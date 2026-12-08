@@ -17,6 +17,8 @@ pub type CUstream = *mut c_void;
 pub type CUevent = *mut c_void;
 pub type CUgraph = *mut c_void;
 pub type CUgraphExec = *mut c_void;
+pub type CUgraphNode = *mut c_void;
+pub type CUgraphConditionalHandle = u64;
 
 pub const CUDA_SUCCESS: CUresult = 0;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
@@ -27,6 +29,31 @@ pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
 pub const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+pub const CU_GRAPH_COND_ASSIGN_DEFAULT: c_uint = 0x01;
+pub const CU_GRAPH_COND_TYPE_WHILE: c_int = 1;
+pub const CU_GRAPH_NODE_TYPE_CONDITIONAL: c_int = 13;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUDA_CONDITIONAL_NODE_PARAMS {
+    pub handle: CUgraphConditionalHandle,
+    pub node_type: c_int,
+    pub size: c_uint,
+    pub ph_graph_out: *mut CUgraph,
+    pub ctx: CUcontext,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUgraphNodeParamsConditional {
+    pub node_type: c_int,
+    pub reserved0: [c_int; 3],
+    pub conditional: CUDA_CONDITIONAL_NODE_PARAMS,
+    pub pad: [u8; 232 - std::mem::size_of::<CUDA_CONDITIONAL_NODE_PARAMS>()],
+    pub reserved2: i64,
+}
+
+const _: () = assert!(std::mem::size_of::<CUgraphNodeParamsConditional>() == 256);
 
 pub struct CudaDriver {
     _lib: Library,
@@ -46,6 +73,7 @@ pub struct CudaDriver {
     pub cuMemHostGetDevicePointer_v2: unsafe extern "C" fn(*mut CUdeviceptr, *mut c_void, c_uint) -> CUresult,
     pub cuMemcpyHtoD_v2: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize) -> CUresult,
     pub cuMemcpyDtoH_v2: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize) -> CUresult,
+    pub cuMemcpyDtoD_v2: unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize) -> CUresult,
     pub cuMemcpyHtoDAsync_v2: unsafe extern "C" fn(CUdeviceptr, *const c_void, usize, CUstream) -> CUresult,
     pub cuMemcpyDtoHAsync_v2: unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
     pub cuModuleLoadData: unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult,
@@ -74,6 +102,32 @@ pub struct CudaDriver {
     pub cuGraphLaunch: unsafe extern "C" fn(CUgraphExec, CUstream) -> CUresult,
     pub cuGraphExecDestroy: unsafe extern "C" fn(CUgraphExec) -> CUresult,
     pub cuGraphDestroy: unsafe extern "C" fn(CUgraph) -> CUresult,
+    // Optional CUDA 12.4+ conditional graph APIs
+    pub cuGraphCreate: Option<unsafe extern "C" fn(*mut CUgraph, c_uint) -> CUresult>,
+    pub cuGraphConditionalHandleCreate:
+        Option<unsafe extern "C" fn(*mut CUgraphConditionalHandle, CUgraph, CUcontext, c_uint, c_uint) -> CUresult>,
+    pub cuGraphAddNode: Option<
+        unsafe extern "C" fn(
+            *mut CUgraphNode,
+            CUgraph,
+            *const CUgraphNode,
+            usize,
+            *mut CUgraphNodeParamsConditional,
+        ) -> CUresult,
+    >,
+    pub cuGraphAddChildGraphNode: Option<
+        unsafe extern "C" fn(*mut CUgraphNode, CUgraph, *const CUgraphNode, usize, CUgraph) -> CUresult,
+    >,
+    pub cuStreamBeginCaptureToGraph: Option<
+        unsafe extern "C" fn(
+            CUstream,
+            CUgraph,
+            *const CUgraphNode,
+            *const c_void,
+            usize,
+            c_int,
+        ) -> CUresult,
+    >,
     pub cuGetErrorString: Option<unsafe extern "C" fn(CUresult, *mut *const c_char) -> CUresult>,
 }
 
@@ -141,6 +195,7 @@ impl CudaDriver {
             cuMemHostGetDevicePointer_v2: sym!(b"cuMemHostGetDevicePointer_v2\0"),
             cuMemcpyHtoD_v2: sym!(b"cuMemcpyHtoD_v2\0"),
             cuMemcpyDtoH_v2: sym!(b"cuMemcpyDtoH_v2\0"),
+            cuMemcpyDtoD_v2: sym!(b"cuMemcpyDtoD_v2\0"),
             cuMemcpyHtoDAsync_v2: sym!(b"cuMemcpyHtoDAsync_v2\0"),
             cuMemcpyDtoHAsync_v2: sym!(b"cuMemcpyDtoHAsync_v2\0"),
             cuModuleLoadData: sym!(b"cuModuleLoadData\0"),
@@ -161,6 +216,11 @@ impl CudaDriver {
             cuGraphLaunch: sym!(b"cuGraphLaunch\0"),
             cuGraphExecDestroy: sym!(b"cuGraphExecDestroy\0"),
             cuGraphDestroy: sym!(b"cuGraphDestroy\0"),
+            cuGraphCreate: unsafe { lib.get(b"cuGraphCreate\0").ok().map(|s| *s) },
+            cuGraphConditionalHandleCreate: unsafe { lib.get(b"cuGraphConditionalHandleCreate\0").ok().map(|s| *s) },
+            cuGraphAddNode: unsafe { lib.get(b"cuGraphAddNode\0").ok().map(|s| *s) },
+            cuGraphAddChildGraphNode: unsafe { lib.get(b"cuGraphAddChildGraphNode\0").ok().map(|s| *s) },
+            cuStreamBeginCaptureToGraph: unsafe { lib.get(b"cuStreamBeginCaptureToGraph\0").ok().map(|s| *s) },
             cuGetErrorString: unsafe { lib.get(b"cuGetErrorString\0").ok().map(|s| *s) },
             _lib: lib,
         };

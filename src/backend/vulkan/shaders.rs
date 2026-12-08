@@ -352,10 +352,13 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let tx = lid.x; // 0..15 -> 2 consecutive columns
     let ty = lid.y; // 0..15 -> 2 consecutive rows
     let tid = ty * 16u + tx;
-    let m0 = wg.y * BM;
-    let n0 = wg.x * BN;
+    // M-major dispatch order (wg.x = M tiles, wg.y = N tiles) keeps W columns hot in L2 across M tiles
+    let m0 = wg.x * BM;
+    let n0 = wg.y * BN;
     let paired = (pc.epi == 1u || pc.epi == 2u);
     let kh = pc.K >> 1u;
+    let inside_m = (m0 + BM) <= pc.M;
+    let inside_n = (n0 + BN) <= pc.N;
 
     var c00 = 0.0; var c01 = 0.0; var c10 = 0.0; var c11 = 0.0;
     var d00 = 0.0; var d01 = 0.0; var d10 = 0.0; var d11 = 0.0;
@@ -373,7 +376,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             let c2 = (pidx & 15u) * 2u;
             let gm = m0 + r;
             var pa = vec2<f32>(0.0, 0.0);
-            if (gm < pc.M && k0 + c2 < pc.K) {
+            if ((inside_m || gm < pc.M) && k0 + c2 < pc.K) {
                 pa = unpack2x16float(X_u32[gm * kh + ((k0 + c2) >> 1u)]);
             }
             sA[r * STR + c2] = pa.x;
@@ -381,7 +384,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
 
             let gn = n0 + r;
             var pb = vec2<f32>(0.0, 0.0);
-            if (gn < w_rows && k0 + c2 < pc.K) {
+            if ((inside_n || gn < w_rows) && k0 + c2 < pc.K) {
                 pb = unpack2x16float(W_u32[pc.w_off_u32 + gn * kh + ((k0 + c2) >> 1u)]);
             }
             sB[r * STR + c2] = pb.x;
@@ -410,7 +413,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
                 let c2 = (pidx & 15u) * 2u;
                 let gn = n0 + pc.N + r;
                 var pb = vec2<f32>(0.0, 0.0);
-                if (gn < w_rows && k0 + c2 < pc.K) {
+                if ((inside_n || gn < w_rows) && k0 + c2 < pc.K) {
                     pb = unpack2x16float(W_u32[pc.w_off_u32 + gn * kh + ((k0 + c2) >> 1u)]);
                 }
                 sB[r * STR + c2] = pb.x;
@@ -582,7 +585,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
     let ST_u32 = (3u * pc.D) >> 1u;
     let D_u32 = pc.D >> 1u;
     let HD_u32 = pc.HD >> 1u;
-    let scale = inverseSqrt(f32(pc.HD));
+    let scale = inverseSqrt(f32(pc.HD)) * 1.44269504;
 
     // Each lane holds up to 3 pairs (6 floats -> covers 32*6 = 192 >= 160)
     var q0 = vec2<f32>(0.0); var q1 = vec2<f32>(0.0); var q2 = vec2<f32>(0.0);
@@ -622,8 +625,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
 
         if (q_row < pc.T) {
             let mn = max(m, s);
-            let corr = exp(m - mn);
-            let p = exp(s - mn);
+            let corr = exp2(m - mn);
+            let p = exp2(s - mn);
             l = l * corr + p;
             m = mn;
             let vb = j * ST_u32 + 2u * D_u32 + h * HD_u32;
@@ -725,22 +728,16 @@ var<workgroup> red_ss: array<f32, 256>;
 
 fn silu(x: f32) -> f32 { return x / (1.0 + exp(-x)); }
 
-fn dot_q4_row(row: u32, g: u32, G: u32, xv: ptr<function, array<f32, 32>>, xsum: f32) -> f32 {
-    let wb = pc.w_off_u32 + (row * G + g) * 4u;
-    let m = unpack2x16float(packed_u32[pc.s_off_u32 + row * G + g]);
+fn dot_q4_words(w0: u32, w1: u32, w2: u32, w3: u32, m: vec2<f32>, xv: ptr<function, array<f32, 32>>, xsum: f32) -> f32 {
     var d = 0.0;
-    for (var k = 0u; k < 4u; k += 1u) {
-        let u = packed_u32[wb + k];
-        let b = k * 4u;
-        d += f32(u & 15u) * (*xv)[b]
-           + f32((u >> 8u) & 15u) * (*xv)[b + 1u]
-           + f32((u >> 16u) & 15u) * (*xv)[b + 2u]
-           + f32((u >> 24u) & 15u) * (*xv)[b + 3u];
-        d += f32((u >> 4u) & 15u) * (*xv)[b + 16u]
-           + f32((u >> 12u) & 15u) * (*xv)[b + 17u]
-           + f32((u >> 20u) & 15u) * (*xv)[b + 18u]
-           + f32((u >> 28u) & 15u) * (*xv)[b + 19u];
-    }
+    d += f32(w0 & 15u) * (*xv)[0] + f32((w0 >> 8u) & 15u) * (*xv)[1] + f32((w0 >> 16u) & 15u) * (*xv)[2] + f32((w0 >> 24u) & 15u) * (*xv)[3]
+       + f32(w0 & 240u) * (*xv)[16] + f32((w0 >> 8u) & 240u) * (*xv)[17] + f32((w0 >> 16u) & 240u) * (*xv)[18] + f32((w0 >> 24u) & 240u) * (*xv)[19];
+    d += f32(w1 & 15u) * (*xv)[4] + f32((w1 >> 8u) & 15u) * (*xv)[5] + f32((w1 >> 16u) & 15u) * (*xv)[6] + f32((w1 >> 24u) & 15u) * (*xv)[7]
+       + f32(w1 & 240u) * (*xv)[20] + f32((w1 >> 8u) & 240u) * (*xv)[21] + f32((w1 >> 16u) & 240u) * (*xv)[22] + f32((w1 >> 24u) & 240u) * (*xv)[23];
+    d += f32(w2 & 15u) * (*xv)[8] + f32((w2 >> 8u) & 15u) * (*xv)[9] + f32((w2 >> 16u) & 15u) * (*xv)[10] + f32((w2 >> 24u) & 15u) * (*xv)[11]
+       + f32(w2 & 240u) * (*xv)[24] + f32((w2 >> 8u) & 240u) * (*xv)[25] + f32((w2 >> 16u) & 240u) * (*xv)[26] + f32((w2 >> 24u) & 240u) * (*xv)[27];
+    d += f32(w3 & 15u) * (*xv)[12] + f32((w3 >> 8u) & 15u) * (*xv)[13] + f32((w3 >> 16u) & 15u) * (*xv)[14] + f32((w3 >> 24u) & 15u) * (*xv)[15]
+       + f32(w3 & 240u) * (*xv)[28] + f32((w3 >> 8u) & 240u) * (*xv)[29] + f32((w3 >> 16u) & 240u) * (*xv)[30] + f32((w3 >> 24u) & 240u) * (*xv)[31];
     return m.x * d + m.y * xsum;
 }
 
@@ -753,53 +750,84 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
     let in_bounds = row0 < pc.N;
     let G = pc.K >> 5u;
     let paired = (pc.epi == 1u);
+    let need_ss = (pc.use_norm != 0u) && (pc.epi != 5u);
     let rb = grp * 32u;
 
-    for (var v = 0u; v < pc.M; v += 1u) {
-        var a0 = 0.0; var a1 = 0.0;
-        var b0 = 0.0; var b1 = 0.0;
-        var ss = 0.0;
+    // Accumulate across all M rows (up to 8 on prompt prefill) while loading each weight group ONCE!
+    var a0: array<f32, 8>;
+    var a1: array<f32, 8>;
+    var b0: array<f32, 8>;
+    var b1: array<f32, 8>;
+    var ss: array<f32, 8>;
+    for (var v = 0u; v < 8u; v += 1u) {
+        a0[v] = 0.0; a1[v] = 0.0; b0[v] = 0.0; b1[v] = 0.0; ss[v] = 0.0;
+    }
 
-        if (in_bounds) {
-            var g = lane;
-            loop {
-                if (g >= G) { break; }
+    if (in_bounds) {
+        var g = lane;
+        loop {
+            if (g >= G) { break; }
+            var nw: array<f32, 32>;
+            if (pc.use_norm != 0u) {
+                let nb = pc.norm_off_f32 + g * 32u;
+                for (var i = 0u; i < 32u; i += 1u) { nw[i] = weights_f32[nb + i]; }
+            }
+            let wb0 = pc.w_off_u32 + (row0 * G + g) * 4u;
+            let w00 = packed_u32[wb0]; let w01 = packed_u32[wb0 + 1u]; let w02 = packed_u32[wb0 + 2u]; let w03 = packed_u32[wb0 + 3u];
+            let m0 = unpack2x16float(packed_u32[pc.s_off_u32 + row0 * G + g]);
+            let wb1 = pc.w_off_u32 + ((row0 + 1u) * G + g) * 4u;
+            let w10 = packed_u32[wb1]; let w11 = packed_u32[wb1 + 1u]; let w12 = packed_u32[wb1 + 2u]; let w13 = packed_u32[wb1 + 3u];
+            let m1 = unpack2x16float(packed_u32[pc.s_off_u32 + (row0 + 1u) * G + g]);
+            var u00 = 0u; var u01 = 0u; var u02 = 0u; var u03 = 0u; var mu0 = vec2<f32>(0.0);
+            var u10 = 0u; var u11 = 0u; var u12 = 0u; var u13 = 0u; var mu1 = vec2<f32>(0.0);
+            if (paired) {
+                let ub0 = pc.w_off_u32 + ((row0 + pc.N) * G + g) * 4u;
+                u00 = packed_u32[ub0]; u01 = packed_u32[ub0 + 1u]; u02 = packed_u32[ub0 + 2u]; u03 = packed_u32[ub0 + 3u];
+                mu0 = unpack2x16float(packed_u32[pc.s_off_u32 + (row0 + pc.N) * G + g]);
+                let ub1 = pc.w_off_u32 + ((row0 + 1u + pc.N) * G + g) * 4u;
+                u10 = packed_u32[ub1]; u11 = packed_u32[ub1 + 1u]; u12 = packed_u32[ub1 + 2u]; u13 = packed_u32[ub1 + 3u];
+                mu1 = unpack2x16float(packed_u32[pc.s_off_u32 + (row0 + 1u + pc.N) * G + g]);
+            }
+
+            for (var v = 0u; v < pc.M; v += 1u) {
                 var xv: array<f32, 32>;
                 var xsum = 0.0;
                 if (pc.use_norm != 0u) {
                     let xb = pc.x_off_elem + v * pc.K + g * 32u;
-                    let nb = pc.norm_off_f32 + g * 32u;
                     for (var i = 0u; i < 32u; i += 1u) {
                         let raw = xin_f32[xb + i];
-                        ss += raw * raw;
-                        let s = raw * weights_f32[nb + i];
-                        xv[i] = s;
+                        if (need_ss) { ss[v] += raw * raw; }
+                        let s = raw * nw[i];
                         xsum += s;
+                        xv[i] = select(s, s * 0.0625, i >= 16u);
                     }
                 } else {
                     let xb = (v * pc.K + g * 32u) >> 1u;
                     for (var i = 0u; i < 16u; i += 1u) {
                         let p = unpack2x16float(xin_u32[xb + i]);
-                        xv[i * 2u] = p.x;
-                        xv[i * 2u + 1u] = p.y;
                         xsum += p.x + p.y;
+                        let sc = select(1.0, 0.0625, i >= 8u);
+                        xv[i * 2u] = p.x * sc;
+                        xv[i * 2u + 1u] = p.y * sc;
                     }
                 }
-                a0 += dot_q4_row(row0, g, G, &xv, xsum);
-                a1 += dot_q4_row(row0 + 1u, g, G, &xv, xsum);
+                a0[v] += dot_q4_words(w00, w01, w02, w03, m0, &xv, xsum);
+                a1[v] += dot_q4_words(w10, w11, w12, w13, m1, &xv, xsum);
                 if (paired) {
-                    b0 += dot_q4_row(row0 + pc.N, g, G, &xv, xsum);
-                    b1 += dot_q4_row(row0 + 1u + pc.N, g, G, &xv, xsum);
+                    b0[v] += dot_q4_words(u00, u01, u02, u03, mu0, &xv, xsum);
+                    b1[v] += dot_q4_words(u10, u11, u12, u13, mu1, &xv, xsum);
                 }
-                g += 32u;
             }
+            g += 32u;
         }
+    }
 
-        red_a0[rb + lane] = a0;
-        red_a1[rb + lane] = a1;
-        red_b0[rb + lane] = b0;
-        red_b1[rb + lane] = b1;
-        red_ss[rb + lane] = ss;
+    for (var v = 0u; v < pc.M; v += 1u) {
+        red_a0[rb + lane] = a0[v];
+        red_a1[rb + lane] = a1[v];
+        red_b0[rb + lane] = b0[v];
+        red_b1[rb + lane] = b1[v];
+        red_ss[rb + lane] = ss[v];
         workgroupBarrier();
 
         var stride = 16u;
@@ -817,7 +845,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         }
 
         if (in_bounds && lane == 0u) {
-            let inv = select(1.0, inverseSqrt(red_ss[rb] / f32(pc.K) + pc.eps), pc.use_norm != 0u);
+            let inv = select(1.0, inverseSqrt(red_ss[rb] / f32(pc.K) + pc.eps), need_ss);
             let va0 = red_a0[rb] * inv;
             let va1 = red_a1[rb] * inv;
             let o = v * pc.N + row0;
@@ -1260,7 +1288,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
     let nkeys = pos + 1u;
     let q_dim_u32 = pc.heads * 64u;
     let stride_u32 = q_dim_u32 + 2u * pc.kv_heads * 64u;
-    let scale = inverseSqrt(128.0);
+    let scale = inverseSqrt(128.0) * 1.44269504;
 
     let qv = unpack2x16float(qkv_u32[row * stride_u32 + h * 64u + tid]) * scale;
     q[tid] = qv;
@@ -1285,8 +1313,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         let score = red[0];
         workgroupBarrier();
         let mn = max(m, score);
-        let corr = exp(m - mn);
-        let p = exp(score - mn);
+        let corr = exp2(m - mn);
+        let p = exp2(score - mn);
         l = l * corr + p;
         m = mn;
         let vv = unpack2x16float(cache_v_u32[c_base + j * 64u + tid]);
@@ -1341,7 +1369,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         workgroupBarrier();
         s = s >> 1u;
     }
-    let inv = inverseSqrt(red[0] / 128.0 + pc.eps) * inverseSqrt(128.0);
+    let inv = inverseSqrt(red[0] / 128.0 + pc.eps) * inverseSqrt(128.0) * 1.44269504;
     let d0 = tid * 2u;
     let qv = vec2<f32>(
         raw.x * inv * weights_f32[pc.qw_off + d0],
@@ -1373,8 +1401,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) t
         let score = red[0];
         workgroupBarrier();
         let mn = max(m, score);
-        let corr = exp(m - mn);
-        let p = exp(score - mn);
+        let corr = exp2(m - mn);
+        let p = exp2(score - mn);
         l = l * corr + p;
         m = mn;
         let vv = unpack2x16float(ckv_u32[base + ckv_dim_u32 + ckvh * 64u + tid]);

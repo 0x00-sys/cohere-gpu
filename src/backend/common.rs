@@ -55,6 +55,63 @@ pub fn compute_rope_tables(positions: usize, head_dim: usize, theta: f64) -> (Ve
     (cos_t, sin_t)
 }
 
+/// Precomputed RoPE tables packed as interleaved (cos, sin) float2 pairs.
+pub fn compute_rope_tables_packed(positions: usize, head_dim: usize, theta: f64) -> Vec<[f32; 2]> {
+    let half = head_dim / 2;
+    let mut cs = vec![[0.0f32; 2]; positions * half];
+    for p in 0..positions {
+        for i in 0..half {
+            let inv = (1.0f64 / theta.powf((2 * i) as f64 / head_dim as f64)) as f32;
+            let a = (p as f32) * inv;
+            cs[p * half + i] = [a.cos(), a.sin()];
+        }
+    }
+    cs
+}
+
+/// Precomputed 512-point real FFT twiddles W_N^k = (cos(-2*pi*k/N), sin(-2*pi*k/N)) for k in 0..N/2.
+pub fn compute_fft_twiddles(n_fft: usize) -> Vec<[f32; 2]> {
+    let half = n_fft / 2;
+    let mut tw = vec![[0.0f32; 2]; half];
+    for k in 0..half {
+        let a = -2.0 * std::f64::consts::PI * (k as f64) / (n_fft as f64);
+        tw[k] = [a.cos() as f32, a.sin() as f32];
+    }
+    tw
+}
+
+/// Sparse non-zero [k_start, k_end) bin ranges for each mel filter row.
+pub fn compute_mel_bin_ranges(filters: &[f32], bins: usize, nb: usize) -> Vec<[i32; 2]> {
+    let mut ranges = vec![[0i32; 2]; bins];
+    for b in 0..bins {
+        let mut lo = nb;
+        let mut hi = 0usize;
+        for k in 0..nb {
+            if filters[b * nb + k] != 0.0 {
+                if k < lo {
+                    lo = k;
+                }
+                hi = k + 1;
+            }
+        }
+        if lo < hi {
+            ranges[b] = [lo as i32, hi as i32];
+        }
+    }
+    ranges
+}
+
+/// Transpose depthwise/conv weights from [C][KS] to [KS][C] for coalesced GPU loads.
+pub fn transpose_conv_weights(src: &[f32], channels: usize, ks: usize) -> Vec<f32> {
+    let mut dst = vec![0.0f32; ks * channels];
+    for k in 0..ks {
+        for c in 0..channels {
+            dst[k * channels + c] = src[c * ks + k];
+        }
+    }
+    dst
+}
+
 /// Group-32 asymmetric 4-bit quantization: w = q * scale + offset, q in 0..15.
 /// Packed layout per group of 32: 16 bytes where byte j stores elem[j] in low nibble and elem[j+16] in high nibble.
 /// Scales/offsets stored as packed f16 pairs [scale, offset] per group.

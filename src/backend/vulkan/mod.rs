@@ -913,8 +913,8 @@ impl VulkanBackend {
             &self.p_gemm,
             &[x_buf, &self.weight_slabs[wloc.slab], b_buf, out_u32, out_f32],
             &pc,
-            n.div_ceil(32) as u32,
             m.div_ceil(32) as u32,
+            n.div_ceil(32) as u32,
             1,
         )
     }

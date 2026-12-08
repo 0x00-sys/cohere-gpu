@@ -14,19 +14,19 @@ Measured on **LibriSpeech test-clean** (2,620 clips, 5.4 hours of English speech
 
 | Model / Engine | Mode | WER | Speed (RTFx) | Median | p95 |
 |---|---|---:|---:|---:|---:|
-| **Nano 450M** (`cohere-gpu`, CUDA int4) | clean | **1.82%** | **832x** | **7.8 ms** | **17.3 ms** |
-| **Nano 450M** (`cohere-gpu`, CUDA int4) | verbatim | **1.77%** | **785x** | **8.2 ms** | **18.3 ms** |
-| **Nano 450M** (`cohere-gpu`, CUDA int8) | verbatim | **1.77%** | **698x** | **8.8 ms** | **21.8 ms** |
-| **Full 2B** (`cohere-gpu`, CUDA int4) | verbatim | **1.50%** | **290x** | **23.7 ms** | **43.7 ms** |
-| **Full 2B** (`cohere-gpu`, CUDA int4) | clean | **1.55%** | **281x** | **24.2 ms** | **46.0 ms** |
+| **Nano 450M** (`cohere-gpu`, CUDA int4) | verbatim | **1.77%** | **1,042x** | **6.3 ms** | **13.5 ms** |
+| **Nano 450M** (`cohere-gpu`, CUDA int4) | clean | **1.82%** | **1,025x** | **6.4 ms** | **13.6 ms** |
+| **Nano 450M** (`cohere-gpu`, CUDA int8) | verbatim | **1.77%** | **705x** | **8.8 ms** | **22.3 ms** |
+| **Full 2B** (`cohere-gpu`, CUDA int4) | verbatim | **1.50%** | **335x** | **19.4 ms** | **38.6 ms** |
+| **Full 2B** (`cohere-gpu`, CUDA int4) | clean | **1.55%** | **310x** | **20.6 ms** | **45.4 ms** |
 
 ### Same-slice comparison vs. stock PyTorch (`transformers`, CUDA bf16, same RTX 4090)
 
 | Model | Engine | Clips | WER | Speed (RTFx) | Median | Speedup |
 |---|---|---:|---:|---:|---:|---:|
-| **Nano 450M** | `cohere-gpu` (CUDA int4) | 200 | 1.82% | **784x** | **9.8 ms** | **29x** |
+| **Nano 450M** | `cohere-gpu` (CUDA int4) | 200 | 1.82% | **1,184x** | **6.9 ms** | **44x** |
 | **Nano 450M** | PyTorch `transformers` (CUDA bf16) | 200 | 1.65% | 27x | 279.0 ms | 1x |
-| **Full 2B** | `cohere-gpu` (CUDA int4) | 100 | 1.15% | **320x** | **27.3 ms** | **25x** |
+| **Full 2B** | `cohere-gpu` (CUDA int4) | 100 | 1.15% | **376x** | **20.9 ms** | **29x** |
 | **Full 2B** | PyTorch `transformers` (CUDA bf16) | 100 | 1.15% | 13x | 627.4 ms | 1x |
 
 WER is scored with Whisper's `EnglishTextNormalizer` (Open ASR Leaderboard convention).
@@ -98,8 +98,8 @@ println!("{}", result.text);
 
 Every backend implements the `Backend` trait in `src/backend/mod.rs` and shares the same weight format, tokenizer, audio pipeline, and quantization layouts:
 
-- **CUDA (`src/backend/cuda/`, `kernels/cuda/cohere.cu`):** Dynamically loads the NVIDIA driver (`nvcuda.dll` / `libcuda.so.1`) with embedded `sm_80` and `sm_75` PTX. Uses 2-stage `cp.async` double-buffered Tensor Core GEMMs (`mma.sync.aligned.m16n8k16`) with Split-K residual projections and fused epilogues, Tensor Core FlashAttention-2 for encoder self-attention (`HD = 96` and `HD = 160`), GPU-side mel extraction, specialized 4-bit/8-bit/fp16 fused-RMSNorm decoder GEMVs, and pre-captured bucketed encoder + multi-step decoder CUDA Graphs with GPU-resident loop state.
-- **Vulkan (`src/backend/vulkan/`):** Dynamically loads `vulkan-1.dll` / `libvulkan.so.1` via `ash` and compiles WGSL compute shaders to SPIR-V 1.3 via `naga`. Packs fp16 weights and activations as `u32` pairs (`unpack2x16float` / `pack2x16float`) without requiring optional 16-bit storage extensions, uses subgroup-size-independent shared-memory reductions (compatible with AMD Wave64/Wave32, Intel Xe/Arc, and NVIDIA Warp32), and chunks weights into <=1 GiB slabs so the 4 GiB 2B model stays within `maxStorageBufferRange`.
+- **CUDA (`src/backend/cuda/`, `kernels/cuda/cohere.cu`):** Dynamically loads the NVIDIA driver (`nvcuda.dll` / `libcuda.so.1`) with embedded `sm_80` and `sm_75` PTX. Uses a 512-point real FFT GPU mel frontend with sparse filter ranges, M-major 2-stage `cp.async` + `ldmatrix` Tensor Core GEMMs (`mma.sync.aligned.m16n8k16`) with Split-K residual projections and fused epilogues, Tensor Core FlashAttention-2 (`HD = 96` and `HD = 160`) with `exp2` online softmax, single-barrier `half2` 4-bit fused-RMSNorm decoder GEMVs with fused argmax, merged head-first cross-attention KV projections, and bucketed encoder + CUDA 12.4+ conditional `WHILE` decoder graphs (with automatic multi-step graph fallback on older drivers).
+- **Vulkan (`src/backend/vulkan/`):** Dynamically loads `vulkan-1.dll` / `libvulkan.so.1` via `ash` and compiles WGSL compute shaders to SPIR-V 1.3 via `naga`. Packs fp16 weights and activations as `u32` pairs (`unpack2x16float` / `pack2x16float`) without requiring optional 16-bit storage extensions, uses M-major tiled GEMMs, prompt-prefill weight reuse, `exp2` online softmax, subgroup-size-independent shared-memory reductions (compatible with AMD Wave64/Wave32, Intel Xe/Arc, and NVIDIA Warp32), and chunks weights into <=1 GiB slabs so the 4 GiB 2B model stays within `maxStorageBufferRange`.
 - **CPU (`src/backend/cpu.rs`):** Multi-threaded Rayon fallback supporting Int4, Int8, and Fp16.
 
 ### Export-time weight folds (`tools/export.py`)

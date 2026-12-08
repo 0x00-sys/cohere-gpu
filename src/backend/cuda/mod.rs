@@ -4,7 +4,9 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::backend::common::{compute_dft_tables, compute_rope_tables, QuantMode};
+use crate::backend::common::{
+    compute_fft_twiddles, compute_mel_bin_ranges, compute_rope_tables_packed, transpose_conv_weights, QuantMode,
+};
 use crate::backend::cuda::ffi::*;
 use crate::backend::{Backend, BackendKind, ChunkOutput, ChunkTiming, DeviceInfo};
 use crate::error::{Error, Result};
@@ -12,6 +14,8 @@ use crate::model::Model;
 
 const PTX_SM80: &[u8] = include_bytes!("../../../kernels/cuda/cohere_sm80.ptx");
 const PTX_SM75: &[u8] = include_bytes!("../../../kernels/cuda/cohere_sm75.ptx");
+const PTX_COND_SM80: &[u8] = include_bytes!("../../../kernels/cuda/cohere_cond_sm80.ptx");
+const PTX_COND_SM75: &[u8] = include_bytes!("../../../kernels/cuda/cohere_cond_sm75.ptx");
 
 const EPI_STORE: i32 = 0;
 const EPI_SWIGLU: i32 = 1;
@@ -19,9 +23,11 @@ const EPI_GLU: i32 = 2;
 const EPI_SILU: i32 = 3;
 const EPI_RESIDUAL: i32 = 4;
 const EPI_FLOAT: i32 = 5;
+const EPI_ARGMAX: i32 = 6;
 
 const MAX_ROWS: usize = 8;
-const DA_THREADS: u32 = 256; // DA_WARPS = 8
+const DA_THREADS_SELF_PROMPT: u32 = 128; // NSG = 4
+const DA_THREADS: u32 = 256; // NSG = 8
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -143,6 +149,10 @@ struct DecMatRef {
     w_ptr: CUdeviceptr,
     s_ptr: CUdeviceptr,
     rows_per_warp: usize,
+    q4_func: CUfunction,
+    q4_per_block: usize,
+    q4_threads: u32,
+    q4_specialized: bool,
     epi: i32,
     use_norm: i32,
 }
@@ -170,16 +180,20 @@ struct Kernels {
     gemm_16x16_p: CUfunction,
     gemm_16x32: CUfunction,
     gemm_16x32_p: CUfunction,
-    gemm_32x32: CUfunction,
     gemm_32x32_p: CUfunction,
+    gemm_32x64: CUfunction,
+    gemm_64x32: CUfunction,
+    gemm_64x32_p: CUfunction,
     gemm_64x64: CUfunction,
     gemm_64x64_p: CUfunction,
     rmsnorm_rows: CUfunction,
-    gemv_q4_store_norm_r1: CUfunction,
-    gemv_q4_res_r1: CUfunction,
-    gemv_q4_swiglu_norm_r2: CUfunction,
-    gemv_q4_float_norm_r4: CUfunction,
+    gemv_q4_store_norm_k1024_l32_t256: CUfunction,
+    gemv_q4_res_k1024_l32_t256: CUfunction,
+    gemv_q4_res_k3072_l32_t256: CUfunction,
+    gemv_q4_swiglu_norm_k1024_l32_r2_t256: CUfunction,
+    gemv_q4_argmax_norm_k1024_l32_r4_t256: CUfunction,
     gemv_q4_r1_rows: CUfunction,
+    gemv_q4_generic: CUfunction,
     gemv_q8_r1: CUfunction,
     gemv_q8_r2: CUfunction,
     gemv_q8_r4: CUfunction,
@@ -189,6 +203,8 @@ struct Kernels {
     quantize_rows_q4: CUfunction,
     quantize_rows_q8: CUfunction,
     qk_norm_rope: CUfunction,
+    qk_norm_rope96: CUfunction,
+    qk_norm_rope160: CUfunction,
     attn_enc: CUfunction,
     attn_enc_96: CUfunction,
     attn_enc_160: CUfunction,
@@ -197,12 +213,14 @@ struct Kernels {
     mel_stats: CUfunction,
     sub_conv0: CUfunction,
     sub_dw: CUfunction,
+    cross_kv_norm_transpose: CUfunction,
     dec_embed: CUfunction,
     dec_prep: CUfunction,
     dec_self_attn: CUfunction,
     dec_self_attn_one: CUfunction,
     dec_cross_attn: CUfunction,
     dec_next: CUfunction,
+    dec_next_cond: Option<CUfunction>,
 }
 
 struct EncBucket {
@@ -215,6 +233,7 @@ pub struct CudaBackend {
     device: CUdevice,
     ctx: CUcontext,
     module: CUmodule,
+    cond_module: Option<CUmodule>,
     stream: CUstream,
     ev_start: CUevent,
     ev_enc: CUevent,
@@ -227,11 +246,18 @@ pub struct CudaBackend {
 
     d_weights: DevBuf,
     d_packed: Option<DevBuf>,
+    d_cross_kv_w: DevBuf,
+    d_cross_kn_w: DevBuf,
     d_audio: DevBuf,
     d_mel: DevBuf,
     d_mel_stats: DevBuf,
-    d_mel_cos: DevBuf,
-    d_mel_sin: DevBuf,
+    d_mel_tw: DevBuf,
+    d_mel_bin_range: DevBuf,
+    d_conv_w: DevBuf,
+    sub_conv0_w_off: u64,
+    sub_dw1_w_off: u64,
+    sub_dw2_w_off: u64,
+    enc_dw_w_offs: Vec<u64>,
     d_sub0: DevBuf,
     d_sub1: DevBuf,
     d_sub1p: DevBuf,
@@ -245,10 +271,8 @@ pub struct CudaBackend {
     d_g: DevBuf,
     d_g2: DevBuf,
     d_enc: DevBuf,
-    d_enc_cos: DevBuf,
-    d_enc_sin: DevBuf,
-    d_dec_cos: DevBuf,
-    d_dec_sin: DevBuf,
+    d_enc_cossin: DevBuf,
+    d_dec_cossin: DevBuf,
     d_cross_kv: DevBuf,
     d_xd: DevBuf,
     d_dqkv: DevBuf,
@@ -271,8 +295,10 @@ pub struct CudaBackend {
     dec_embed_ptr: CUdeviceptr,
     dec_final_norm_ptr: CUdeviceptr,
 
-    // Pre-captured CUDA Graphs (encoder buckets + decoder step graphs)
+    // Pre-captured CUDA Graphs (encoder buckets + conditional decode loop + fallback step graphs)
     enc_buckets: Vec<EncBucket>,
+    graph_dec_loop: Option<(usize, CUgraphExec)>,
+    graph_while_step: Option<CUgraphExec>,
     graph_prompt: Option<(usize, CUgraphExec)>,
     graph_steps_4: CUgraphExec,
     graph_steps_8: CUgraphExec,
@@ -314,21 +340,51 @@ impl CudaBackend {
             "cuModuleLoadData",
         )?;
 
+        // Optionally load conditional-graph companion PTX on CUDA 12.4+ drivers
+        let has_cond_api = drv.cuGraphCreate.is_some()
+            && drv.cuGraphConditionalHandleCreate.is_some()
+            && drv.cuGraphAddNode.is_some()
+            && drv.cuGraphAddChildGraphNode.is_some()
+            && drv.cuStreamBeginCaptureToGraph.is_some();
+        let (cond_module, dec_next_cond) = if has_cond_api {
+            let cond_slice = if major >= 8 { PTX_COND_SM80 } else { PTX_COND_SM75 };
+            let mut cond_nul = Vec::with_capacity(cond_slice.len() + 1);
+            cond_nul.extend_from_slice(cond_slice);
+            cond_nul.push(0);
+            let mut cm: CUmodule = std::ptr::null_mut();
+            if unsafe { (drv.cuModuleLoadData)(&mut cm, cond_nul.as_ptr() as *const c_void) } == CUDA_SUCCESS {
+                if let Ok(f) = drv.get_function(cm, "dec_next_cond") {
+                    (Some(cm), Some(f))
+                } else {
+                    unsafe { (drv.cuModuleUnload)(cm) };
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         let kernels = Kernels {
             gemm_16x16: drv.get_function(module, "gemm_16x16")?,
             gemm_16x16_p: drv.get_function(module, "gemm_16x16_p")?,
             gemm_16x32: drv.get_function(module, "gemm_16x32")?,
             gemm_16x32_p: drv.get_function(module, "gemm_16x32_p")?,
-            gemm_32x32: drv.get_function(module, "gemm_32x32")?,
             gemm_32x32_p: drv.get_function(module, "gemm_32x32_p")?,
+            gemm_32x64: drv.get_function(module, "gemm_32x64")?,
+            gemm_64x32: drv.get_function(module, "gemm_64x32")?,
+            gemm_64x32_p: drv.get_function(module, "gemm_64x32_p")?,
             gemm_64x64: drv.get_function(module, "gemm_64x64")?,
             gemm_64x64_p: drv.get_function(module, "gemm_64x64_p")?,
             rmsnorm_rows: drv.get_function(module, "rmsnorm_rows")?,
-            gemv_q4_store_norm_r1: drv.get_function(module, "gemv_q4_store_norm_r1")?,
-            gemv_q4_res_r1: drv.get_function(module, "gemv_q4_res_r1")?,
-            gemv_q4_swiglu_norm_r2: drv.get_function(module, "gemv_q4_swiglu_norm_r2")?,
-            gemv_q4_float_norm_r4: drv.get_function(module, "gemv_q4_float_norm_r4")?,
+            gemv_q4_store_norm_k1024_l32_t256: drv.get_function(module, "gemv_q4_store_norm_k1024_l32_t256")?,
+            gemv_q4_res_k1024_l32_t256: drv.get_function(module, "gemv_q4_res_k1024_l32_t256")?,
+            gemv_q4_res_k3072_l32_t256: drv.get_function(module, "gemv_q4_res_k3072_l32_t256")?,
+            gemv_q4_swiglu_norm_k1024_l32_r2_t256: drv.get_function(module, "gemv_q4_swiglu_norm_k1024_l32_r2_t256")?,
+            gemv_q4_argmax_norm_k1024_l32_r4_t256: drv.get_function(module, "gemv_q4_argmax_norm_k1024_l32_r4_t256")?,
             gemv_q4_r1_rows: drv.get_function(module, "gemv_q4_r1_rows")?,
+            gemv_q4_generic: drv.get_function(module, "gemv_q4_generic")?,
             gemv_q8_r1: drv.get_function(module, "gemv_q8_r1")?,
             gemv_q8_r2: drv.get_function(module, "gemv_q8_r2")?,
             gemv_q8_r4: drv.get_function(module, "gemv_q8_r4")?,
@@ -338,6 +394,8 @@ impl CudaBackend {
             quantize_rows_q4: drv.get_function(module, "quantize_rows_q4")?,
             quantize_rows_q8: drv.get_function(module, "quantize_rows_q8")?,
             qk_norm_rope: drv.get_function(module, "qk_norm_rope")?,
+            qk_norm_rope96: drv.get_function(module, "qk_norm_rope96")?,
+            qk_norm_rope160: drv.get_function(module, "qk_norm_rope160")?,
             attn_enc: drv.get_function(module, "attn_enc")?,
             attn_enc_96: drv.get_function(module, "attn_enc_96")?,
             attn_enc_160: drv.get_function(module, "attn_enc_160")?,
@@ -346,12 +404,14 @@ impl CudaBackend {
             mel_stats: drv.get_function(module, "mel_stats")?,
             sub_conv0: drv.get_function(module, "sub_conv0")?,
             sub_dw: drv.get_function(module, "sub_dw")?,
+            cross_kv_norm_transpose: drv.get_function(module, "cross_kv_norm_transpose")?,
             dec_embed: drv.get_function(module, "dec_embed")?,
             dec_prep: drv.get_function(module, "dec_prep")?,
             dec_self_attn: drv.get_function(module, "dec_self_attn")?,
             dec_self_attn_one: drv.get_function(module, "dec_self_attn_one")?,
             dec_cross_attn: drv.get_function(module, "dec_cross_attn")?,
             dec_next: drv.get_function(module, "dec_next")?,
+            dec_next_cond,
         };
 
         let mut stream: CUstream = std::ptr::null_mut();
@@ -385,17 +445,37 @@ impl CudaBackend {
         let l_dec = cfg.decoder.layers;
         let ckv_dim = cfg.decoder.cross_kv_heads() * cfg.decoder.head_dim;
 
-        let (mel_cos, mel_sin) = compute_dft_tables(model.f32_slice("mel.window")?, cfg.mel.n_fft);
-        let (enc_cos, enc_sin) = compute_rope_tables(max_t3 + 8, cfg.encoder.head_dim(), cfg.encoder.rope_theta);
-        let (dec_cos, dec_sin) = compute_rope_tables(max_len + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta);
+        let mel_tw = compute_fft_twiddles(cfg.mel.n_fft);
+        let mel_bin_range = compute_mel_bin_ranges(model.f32_slice("mel.filters")?, bins, cfg.mel.n_fft / 2 + 1);
+        let enc_cossin = compute_rope_tables_packed(max_t3 + 8, cfg.encoder.head_dim(), cfg.encoder.rope_theta);
+        let dec_cossin = compute_rope_tables_packed(max_len + 8, cfg.decoder.head_dim, cfg.decoder.rope_theta);
+
+        // Transpose depthwise/conv0 weights from [C][KS] to [KS][C] once at load for coalesced GPU loads
+        let mut conv_w_host: Vec<f32> = Vec::new();
+        let mut push_conv_t = |name: &str, ch: usize, ks: usize| -> Result<u64> {
+            let off = (conv_w_host.len() * 4) as u64;
+            let t = transpose_conv_weights(model.f32_slice(name)?, ch, ks);
+            conv_w_host.extend_from_slice(&t);
+            Ok(off)
+        };
+        let sub_conv0_w_off = push_conv_t("sub.conv0.w", sub_ch, 9)?;
+        let sub_dw1_w_off = push_conv_t("sub.dw1.w", sub_ch, 9)?;
+        let sub_dw2_w_off = push_conv_t("sub.dw2.w", sub_ch, 9)?;
+        let mut enc_dw_w_offs = Vec::with_capacity(cfg.encoder.layers);
+        for i in 0..cfg.encoder.layers {
+            enc_dw_w_offs.push(push_conv_t(&format!("enc.{i}.conv.dw.w"), d_enc_dim, cfg.encoder.conv_kernel)?);
+        }
 
         let d_audio = DevBuf::alloc(drv, max_audio_samples * 4)?;
         let d_mel = DevBuf::alloc(drv, max_frames * bins * 4)?;
         let d_mel_stats = DevBuf::alloc(drv, bins * 8)?;
-        let d_mel_cos = DevBuf::upload(drv, &mel_cos)?;
-        let d_mel_sin = DevBuf::upload(drv, &mel_sin)?;
+        let d_mel_tw = DevBuf::upload(drv, &mel_tw)?;
+        let d_mel_bin_range = DevBuf::upload(drv, &mel_bin_range)?;
+        let d_conv_w = DevBuf::upload(drv, &conv_w_host)?;
 
-        let d_sub0 = DevBuf::alloc(drv, max_t1 * (bins / 2) * sub_ch * 2)?;
+        // Reuse d_sub0 as scratch for the merged cross.kv.w GEMM at the end of the encoder
+        let sub0_bytes = (max_t1 * (bins / 2) * sub_ch * 2).max(l_dec * max_t3 * 2 * ckv_dim * 2);
+        let d_sub0 = DevBuf::alloc(drv, sub0_bytes)?;
         let d_sub1 = DevBuf::alloc(drv, max_t2 * (bins / 4) * sub_ch * 2)?;
         let d_sub1p = DevBuf::alloc(drv, max_t2 * (bins / 4) * sub_ch * 2)?;
         let d_sub2 = DevBuf::alloc(drv, max_t3 * (bins / 8) * sub_ch * 2)?;
@@ -409,10 +489,26 @@ impl CudaBackend {
         let d_g = DevBuf::alloc(drv, max_t3 * d_enc_dim * 2)?;
         let d_g2 = DevBuf::alloc(drv, max_t3 * d_enc_dim * 2)?;
         let d_enc = DevBuf::alloc(drv, max_t3 * d_enc_dim * 2)?;
-        let d_enc_cos = DevBuf::upload(drv, &enc_cos)?;
-        let d_enc_sin = DevBuf::upload(drv, &enc_sin)?;
-        let d_dec_cos = DevBuf::upload(drv, &dec_cos)?;
-        let d_dec_sin = DevBuf::upload(drv, &dec_sin)?;
+        let d_enc_cossin = DevBuf::upload(drv, &enc_cossin)?;
+        let d_dec_cossin = DevBuf::upload(drv, &dec_cossin)?;
+
+        // Merge all decoder layers' cross.kv.w and cross.kn on GPU so cross-KV runs as 1 GEMM + 1 transpose
+        let ckv_layer_w_bytes = 2 * ckv_dim * d_enc_dim * 2;
+        let ckn_layer_bytes = cfg.decoder.head_dim * 4;
+        let d_cross_kv_w = DevBuf::alloc(drv, l_dec * ckv_layer_w_bytes)?;
+        let d_cross_kn_w = DevBuf::alloc(drv, l_dec * ckn_layer_bytes)?;
+        for i in 0..l_dec {
+            let w_src = d_weights.ptr + model.offset(&format!("dec.{i}.cross.kv.w"))? as u64;
+            let kn_src = d_weights.ptr + model.offset(&format!("dec.{i}.cross.kn"))? as u64;
+            drv.check(
+                unsafe { (drv.cuMemcpyDtoD_v2)(d_cross_kv_w.ptr + (i * ckv_layer_w_bytes) as u64, w_src, ckv_layer_w_bytes) },
+                "merge cross.kv.w",
+            )?;
+            drv.check(
+                unsafe { (drv.cuMemcpyDtoD_v2)(d_cross_kn_w.ptr + (i * ckn_layer_bytes) as u64, kn_src, ckn_layer_bytes) },
+                "merge cross.kn",
+            )?;
+        }
 
         let d_cross_kv = DevBuf::alloc(drv, l_dec * max_t3 * 2 * ckv_dim * 2)?;
         let d_xd = DevBuf::alloc(drv, MAX_ROWS * dd * 4)?;
@@ -421,7 +517,7 @@ impl CudaBackend {
         let d_dah = DevBuf::alloc(drv, MAX_ROWS * dd * 2)?;
         let d_dq = DevBuf::alloc(drv, MAX_ROWS * dd * 2)?;
         let d_dh = DevBuf::alloc(drv, MAX_ROWS * cfg.decoder.ffn * 2)?;
-        let d_logits = DevBuf::alloc(drv, cfg.decoder.vocab * 4)?;
+        let d_logits = DevBuf::alloc(drv, cfg.decoder.vocab * 8)?;
         let cache_layer_bytes = cfg.decoder.kv_heads * max_len * cfg.decoder.head_dim * 2;
         let d_cache_k = DevBuf::alloc(drv, l_dec * cache_layer_bytes)?;
         let d_cache_v = DevBuf::alloc(drv, l_dec * cache_layer_bytes)?;
@@ -455,6 +551,7 @@ impl CudaBackend {
             device,
             ctx,
             module,
+            cond_module,
             stream,
             ev_start,
             ev_enc,
@@ -466,11 +563,18 @@ impl CudaBackend {
             kernels,
             d_weights,
             d_packed,
+            d_cross_kv_w,
+            d_cross_kn_w,
             d_audio,
             d_mel,
             d_mel_stats,
-            d_mel_cos,
-            d_mel_sin,
+            d_mel_tw,
+            d_mel_bin_range,
+            d_conv_w,
+            sub_conv0_w_off,
+            sub_dw1_w_off,
+            sub_dw2_w_off,
+            enc_dw_w_offs,
             d_sub0,
             d_sub1,
             d_sub1p,
@@ -484,10 +588,8 @@ impl CudaBackend {
             d_g,
             d_g2,
             d_enc,
-            d_enc_cos,
-            d_enc_sin,
-            d_dec_cos,
-            d_dec_sin,
+            d_enc_cossin,
+            d_dec_cossin,
             d_cross_kv,
             d_xd,
             d_dqkv,
@@ -508,6 +610,8 @@ impl CudaBackend {
             dec_embed_ptr,
             dec_final_norm_ptr,
             enc_buckets: Vec::new(),
+            graph_dec_loop: None,
+            graph_while_step: None,
             graph_prompt: None,
             graph_steps_4: std::ptr::null_mut(),
             graph_steps_8: std::ptr::null_mut(),
@@ -517,7 +621,7 @@ impl CudaBackend {
         };
 
         // Pre-capture bucketed encoder CUDA Graphs (covers any clip length 0..35 s in 1 cuGraphLaunch!)
-        for &cap in &[64usize, 112, 176, 288, max_t3] {
+        for &cap in &[32usize, 64, 112, 176, 288, max_t3] {
             let b_t3 = cap.min(max_t3);
             if backend.enc_buckets.last().is_some_and(|b| b.max_t3 == b_t3) {
                 continue;
@@ -526,13 +630,25 @@ impl CudaBackend {
             backend.enc_buckets.push(EncBucket { max_t3: b_t3, graph: g });
         }
 
-        // Pre-capture reusable multi-step decoder CUDA Graphs
+        // Pre-capture reusable decoder CUDA Graphs (+ conditional WHILE loop on CUDA 12.4+)
         backend.graph_steps_4 = backend.capture_decoder_graph(4, 1)?;
         backend.graph_steps_8 = backend.capture_decoder_graph(8, 1)?;
+        if backend.kernels.dec_next_cond.is_some() {
+            if let Ok(gw) = backend.capture_while_step_graph() {
+                backend.graph_while_step = Some(gw);
+            }
+        }
         if let Some(p) = backend.model.config.prompts.values().next() {
             let plen = p.len();
             if plen > 0 && plen <= MAX_ROWS {
-                backend.graph_prompt = Some((plen, backend.capture_prompt_graph(plen)?));
+                if backend.kernels.dec_next_cond.is_some() {
+                    if let Ok(gl) = backend.capture_dec_loop_graph(plen) {
+                        backend.graph_dec_loop = Some((plen, gl));
+                    }
+                }
+                if backend.graph_dec_loop.is_none() {
+                    backend.graph_prompt = Some((plen, backend.capture_prompt_graph(plen)?));
+                }
             }
         }
         Ok(backend)
@@ -562,13 +678,24 @@ impl CudaBackend {
             ("mlp.down.w", EPI_RESIDUAL, 0, 1),
         ];
 
+        let q4_select = |epi: i32, norm: i32, k: usize| -> (CUfunction, usize, u32, bool) {
+            match (norm != 0, epi, k) {
+                (true, EPI_STORE, 1024) => (kernels.gemv_q4_store_norm_k1024_l32_t256, 8, 256, true),
+                (false, EPI_RESIDUAL, 1024) => (kernels.gemv_q4_res_k1024_l32_t256, 8, 256, true),
+                (false, EPI_RESIDUAL, 3072) => (kernels.gemv_q4_res_k3072_l32_t256, 8, 256, true),
+                (true, EPI_SWIGLU, 1024) => (kernels.gemv_q4_swiglu_norm_k1024_l32_r2_t256, 16, 256, true),
+                (true, EPI_ARGMAX, 1024) => (kernels.gemv_q4_argmax_norm_k1024_l32_r4_t256, 32, 256, true),
+                _ => (kernels.gemv_q4_generic, 8, 256, false),
+            }
+        };
+
         let mut jobs: Vec<(String, i32, i32, usize)> = Vec::new();
         let head_rpw = match quant {
             QuantMode::Int4 => 4,
             QuantMode::Int8 => 4,
             QuantMode::Fp16 => 2,
         };
-        jobs.push(("dec.embed".into(), EPI_FLOAT, 1, head_rpw));
+        jobs.push(("dec.embed".into(), EPI_ARGMAX, 1, head_rpw));
         for i in 0..dc.layers {
             for &(suffix, epi, norm, rpw_q4) in &role_specs {
                 let rpw = match quant {
@@ -583,6 +710,8 @@ impl CudaBackend {
         let mut refs: std::collections::HashMap<String, DecMatRef> = std::collections::HashMap::new();
         let d_packed = if quant == QuantMode::Fp16 {
             for (name, epi, norm, rpw) in &jobs {
+                let k = model.entry(name)?.shape[1];
+                let (q4_func, q4_per_block, q4_threads, q4_specialized) = q4_select(*epi, *norm, k);
                 let ptr = w_base + model.offset(name)? as u64;
                 refs.insert(
                     name.clone(),
@@ -590,6 +719,10 @@ impl CudaBackend {
                         w_ptr: ptr,
                         s_ptr: 0,
                         rows_per_warp: *rpw,
+                        q4_func,
+                        q4_per_block,
+                        q4_threads,
+                        q4_specialized,
                         epi: *epi,
                         use_norm: *norm,
                     },
@@ -655,12 +788,17 @@ impl CudaBackend {
                         "quantize_rows_q8",
                     )?;
                 }
+                let (q4_func, q4_per_block, q4_threads, q4_specialized) = q4_select(epi, norm, k);
                 refs.insert(
                     name,
                     DecMatRef {
                         w_ptr: q_ptr,
                         s_ptr,
                         rows_per_warp: rpw,
+                        q4_func,
+                        q4_per_block,
+                        q4_threads,
+                        q4_specialized,
                         epi,
                         use_norm: norm,
                     },
@@ -701,6 +839,101 @@ impl CudaBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn launch_gemm_ptr(
+        &self,
+        x_ptr: CUdeviceptr,
+        w_ptr: CUdeviceptr,
+        b_ptr: CUdeviceptr,
+        has_bias: i32,
+        out_ptr: CUdeviceptr,
+        grid_m: usize,
+        m_mode: i32,
+        m_mult: i32,
+        n: usize,
+        k: usize,
+        epi: i32,
+        scale: f32,
+    ) -> Result<()> {
+        let paired = epi == EPI_SWIGLU || epi == EPI_GLU;
+        // Match tile size to (M, N) so short clips (<= 5s) never waste half a BM=64 tile or under-fill SMs,
+        // while medium/long clips use 8-warp BK=64 tiles with M-major L2 weight reuse.
+        let (func, bm, bn, threads) = if grid_m <= 64 {
+            if n <= 1280 {
+                (if paired { self.kernels.gemm_16x16_p } else { self.kernels.gemm_16x16 }, 16usize, 16usize, 64u32)
+            } else {
+                (if paired { self.kernels.gemm_16x32_p } else { self.kernels.gemm_16x32 }, 16usize, 32usize, 128u32)
+            }
+        } else if grid_m <= 112 {
+            if n >= 3072 {
+                (if paired { self.kernels.gemm_64x64_p } else { self.kernels.gemm_64x64 }, 64usize, 64usize, 256u32)
+            } else if n >= 2048 {
+                (if paired { self.kernels.gemm_64x32_p } else { self.kernels.gemm_64x32 }, 64usize, 32usize, 128u32)
+            } else if paired {
+                (self.kernels.gemm_32x32_p, 32usize, 32usize, 128u32)
+            } else {
+                (self.kernels.gemm_32x64, 32usize, 64usize, 256u32)
+            }
+        } else if grid_m <= 224 {
+            if n >= 2048 {
+                (if paired { self.kernels.gemm_64x64_p } else { self.kernels.gemm_64x64 }, 64usize, 64usize, 256u32)
+            } else {
+                (if paired { self.kernels.gemm_64x32_p } else { self.kernels.gemm_64x32 }, 64usize, 32usize, 128u32)
+            }
+        } else if paired && n <= 1280 {
+            (self.kernels.gemm_64x32_p, 64usize, 32usize, 128u32)
+        } else {
+            (if paired { self.kernels.gemm_64x64_p } else { self.kernels.gemm_64x64 }, 64usize, 64usize, 256u32)
+        };
+        let m_blocks = grid_m.div_ceil(bm);
+        let n_blocks = n.div_ceil(bn);
+        let split_k: u32 = if epi == EPI_RESIDUAL && (m_blocks * n_blocks) < 192 {
+            if k >= 2048 && (m_blocks * n_blocks) <= 128 {
+                4
+            } else if k >= 768 {
+                2
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        let n_i = n as i32;
+        let k_i = k as i32;
+        let mut params: [*mut c_void; 12] = [
+            &x_ptr as *const _ as *mut c_void,
+            &w_ptr as *const _ as *mut c_void,
+            &b_ptr as *const _ as *mut c_void,
+            &out_ptr as *const _ as *mut c_void,
+            &self.d_state.ptr as *const _ as *mut c_void,
+            &m_mode as *const _ as *mut c_void,
+            &m_mult as *const _ as *mut c_void,
+            &n_i as *const _ as *mut c_void,
+            &k_i as *const _ as *mut c_void,
+            &scale as *const _ as *mut c_void,
+            &epi as *const _ as *mut c_void,
+            &has_bias as *const _ as *mut c_void,
+        ];
+        // M-major grid order (grid_x = M tiles, grid_y = N tiles) keeps all M-tiles sharing the same W columns
+        // resident in L2 simultaneously so weights stream from DRAM once instead of ceil(M/BM) times!
+        self.drv.check(
+            unsafe {
+                (self.drv.cuLaunchKernel)(
+                    func,
+                    m_blocks as u32,
+                    n_blocks as u32,
+                    split_k,
+                    threads, 1, 1,
+                    0,
+                    self.stream,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            },
+            "gemm",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn launch_gemm(
         &self,
         x_ptr: CUdeviceptr,
@@ -720,62 +953,7 @@ impl CudaBackend {
             Some(bn) => (self.w_ptr(bn)?, 1i32),
             None => (self.d_weights.ptr, 0i32),
         };
-        let paired = epi == EPI_SWIGLU || epi == EPI_GLU;
-        // Split-K for residual projections where K is wide and grid M*N would under-utilize 128 SMs
-        let split_k: u32 = if epi == EPI_RESIDUAL && grid_m <= 288 {
-            if k >= 2048 && n <= 1280 {
-                4
-            } else if k >= 768 && n <= 1280 && grid_m <= 176 {
-                2
-            } else {
-                1
-            }
-        } else {
-            1
-        };
-        let (func, bm, bn, threads) = if grid_m <= 112 && n <= 1280 && !paired && split_k == 1 {
-            (self.kernels.gemm_16x16, 16usize, 16usize, 64u32)
-        } else if grid_m <= 112 && n <= 1280 && paired {
-            (self.kernels.gemm_16x16_p, 16usize, 16usize, 64u32)
-        } else if grid_m <= 112 {
-            (if paired { self.kernels.gemm_16x32_p } else { self.kernels.gemm_16x32 }, 16usize, 32usize, 128u32)
-        } else if grid_m <= 224 {
-            (if paired { self.kernels.gemm_32x32_p } else { self.kernels.gemm_32x32 }, 32usize, 32usize, 128u32)
-        } else {
-            (if paired { self.kernels.gemm_64x64_p } else { self.kernels.gemm_64x64 }, 64usize, 64usize, 128u32)
-        };
-        let n_i = n as i32;
-        let k_i = k as i32;
-        let mut params: [*mut c_void; 12] = [
-            &x_ptr as *const _ as *mut c_void,
-            &w_ptr as *const _ as *mut c_void,
-            &b_ptr as *const _ as *mut c_void,
-            &out_ptr as *const _ as *mut c_void,
-            &self.d_state.ptr as *const _ as *mut c_void,
-            &m_mode as *const _ as *mut c_void,
-            &m_mult as *const _ as *mut c_void,
-            &n_i as *const _ as *mut c_void,
-            &k_i as *const _ as *mut c_void,
-            &scale as *const _ as *mut c_void,
-            &epi as *const _ as *mut c_void,
-            &has_bias as *const _ as *mut c_void,
-        ];
-        self.drv.check(
-            unsafe {
-                (self.drv.cuLaunchKernel)(
-                    func,
-                    n.div_ceil(bn) as u32,
-                    grid_m.div_ceil(bm) as u32,
-                    split_k,
-                    threads, 1, 1,
-                    0,
-                    self.stream,
-                    params.as_mut_ptr(),
-                    std::ptr::null_mut(),
-                )
-            },
-            "gemm",
-        )
+        self.launch_gemm_ptr(x_ptr, w_ptr, b_ptr, has_bias, out_ptr, grid_m, m_mode, m_mult, n, k, epi, scale)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -788,7 +966,7 @@ impl CudaBackend {
         k: usize,
         rows: usize,
         norm_ptr: CUdeviceptr,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         let eps = self.model.config.decoder.eps as f32;
         let scale = 1.0f32;
         let gated = 1i32;
@@ -801,7 +979,9 @@ impl CudaBackend {
 
         match self.quant {
             QuantMode::Int4 => {
-                if rows > 1 {
+                if rows > 1 || !mat.q4_specialized {
+                    let func = if rows > 1 { self.kernels.gemv_q4_r1_rows } else { self.kernels.gemv_q4_generic };
+                    let gx = n.div_ceil(8) as u32;
                     let mut params: [*mut c_void; 14] = [
                         &mat.w_ptr as *const _ as *mut c_void,
                         &x_ptr as *const _ as *mut c_void,
@@ -821,20 +1001,15 @@ impl CudaBackend {
                     self.drv.check(
                         unsafe {
                             (self.drv.cuLaunchKernel)(
-                                self.kernels.gemv_q4_r1_rows, grid_x, 1, 1, 256, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut(),
+                                func, gx, 1, 1, 256, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut(),
                             )
                         },
                         "gemv_q4_rows",
-                    )
+                    )?;
+                    Ok(gx)
                 } else {
-                    let func = match (mat.use_norm != 0, mat.epi) {
-                        (true, EPI_STORE) => self.kernels.gemv_q4_store_norm_r1,
-                        (false, EPI_RESIDUAL) => self.kernels.gemv_q4_res_r1,
-                        (true, EPI_SWIGLU) => self.kernels.gemv_q4_swiglu_norm_r2,
-                        (true, EPI_FLOAT) => self.kernels.gemv_q4_float_norm_r4,
-                        _ => unreachable!("unsupported decoder mat specialization"),
-                    };
-                    let mut params: [*mut c_void; 10] = [
+                    let gx = n.div_ceil(mat.q4_per_block) as u32;
+                    let mut params: [*mut c_void; 8] = [
                         &mat.w_ptr as *const _ as *mut c_void,
                         &x_ptr as *const _ as *mut c_void,
                         &mat.s_ptr as *const _ as *mut c_void,
@@ -842,18 +1017,17 @@ impl CudaBackend {
                         &self.d_state.ptr as *const _ as *mut c_void,
                         &norm_ptr as *const _ as *mut c_void,
                         &n_i as *const _ as *mut c_void,
-                        &k_i as *const _ as *mut c_void,
-                        &m_i as *const _ as *mut c_void,
                         &eps as *const _ as *mut c_void,
                     ];
                     self.drv.check(
                         unsafe {
                             (self.drv.cuLaunchKernel)(
-                                func, grid_x, 1, 1, 256, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut(),
+                                mat.q4_func, gx, 1, 1, mat.q4_threads, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut(),
                             )
                         },
-                        "gemv_q4_spec",
-                    )
+                        "gemv_q4_v2",
+                    )?;
+                    Ok(gx)
                 }
             }
             QuantMode::Int8 => {
@@ -889,7 +1063,8 @@ impl CudaBackend {
                         )
                     },
                     "gemv_q8",
-                )
+                )?;
+                Ok(grid_x)
             }
             QuantMode::Fp16 => {
                 let func = if rows > 1 {
@@ -919,7 +1094,8 @@ impl CudaBackend {
                         )
                     },
                     "gemv_f16",
-                )
+                )?;
+                Ok(grid_x)
             }
         }
     }
@@ -935,12 +1111,13 @@ impl CudaBackend {
             &d_i as *const _ as *mut c_void,
             &eps as *const _ as *mut c_void,
         ];
+        let threads = if (d % 128) == 0 && (d / 4) <= 512 { (d / 4) as u32 } else { 256u32 };
         self.drv.check(
             unsafe {
                 (self.drv.cuLaunchKernel)(
                     self.kernels.rmsnorm_rows,
                     grid_rows as u32, 1, 1,
-                    256, 1, 1,
+                    threads, 1, 1,
                     0, self.stream, params.as_mut_ptr(), std::ptr::null_mut(),
                 )
             },
@@ -961,8 +1138,7 @@ impl CudaBackend {
         k_off: usize,
         qw_name: Option<&str>,
         kw_name: &str,
-        cos_ptr: CUdeviceptr,
-        sin_ptr: CUdeviceptr,
+        cossin_ptr: CUdeviceptr,
         do_rope: bool,
         eps: f32,
     ) -> Result<()> {
@@ -971,19 +1147,49 @@ impl CudaBackend {
             Some(n) => self.w_ptr(n)?,
             None => kw_ptr,
         };
-        let hd_i = hd as i32;
         let rs_i = row_stride as i32;
         let qh_i = q_heads as i32;
         let kh_i = k_heads as i32;
         let qo_i = q_off as i32;
         let ko_i = k_off as i32;
         let rope_i = if do_rope { 1i32 } else { 0i32 };
-        let mut params: [*mut c_void; 14] = [
+        if hd == 96 || hd == 160 {
+            let func = if hd == 96 { self.kernels.qk_norm_rope96 } else { self.kernels.qk_norm_rope160 };
+            let nwarps = 4usize;
+            let mut params: [*mut c_void; 12] = [
+                &buf_ptr as *const _ as *mut c_void,
+                &qw_ptr as *const _ as *mut c_void,
+                &kw_ptr as *const _ as *mut c_void,
+                &cossin_ptr as *const _ as *mut c_void,
+                &self.d_state.ptr as *const _ as *mut c_void,
+                &rs_i as *const _ as *mut c_void,
+                &qh_i as *const _ as *mut c_void,
+                &kh_i as *const _ as *mut c_void,
+                &qo_i as *const _ as *mut c_void,
+                &ko_i as *const _ as *mut c_void,
+                &rope_i as *const _ as *mut c_void,
+                &eps as *const _ as *mut c_void,
+            ];
+            return self.drv.check(
+                unsafe {
+                    (self.drv.cuLaunchKernel)(
+                        func,
+                        grid_rows as u32,
+                        (q_heads + k_heads).div_ceil(nwarps) as u32,
+                        1,
+                        (32 * nwarps) as u32, 1, 1,
+                        0, self.stream, params.as_mut_ptr(), std::ptr::null_mut(),
+                    )
+                },
+                "qk_norm_rope_spec",
+            );
+        }
+        let hd_i = hd as i32;
+        let mut params: [*mut c_void; 13] = [
             &buf_ptr as *const _ as *mut c_void,
             &qw_ptr as *const _ as *mut c_void,
             &kw_ptr as *const _ as *mut c_void,
-            &cos_ptr as *const _ as *mut c_void,
-            &sin_ptr as *const _ as *mut c_void,
+            &cossin_ptr as *const _ as *mut c_void,
             &self.d_state.ptr as *const _ as *mut c_void,
             &hd_i as *const _ as *mut c_void,
             &rs_i as *const _ as *mut c_void,
@@ -1025,15 +1231,17 @@ impl CudaBackend {
         let max_t1 = max_t2 * 2;
         let max_t = max_t1 * 2;
 
-        // 1. Mel
+        // 1. Mel (512-pt Real FFT + sparse filter ranges + coalesced mel_stats)
+        let mel_win_ptr = self.w_ptr("mel.window")?;
         let mel_filters_ptr = self.w_ptr("mel.filters")?;
         let preemph = mc.preemphasis as f32;
         let log_guard = mc.log_guard as f32;
-        let mut p_mel: [*mut c_void; 8] = [
+        let mut p_mel: [*mut c_void; 9] = [
             &self.d_audio.ptr as *const _ as *mut c_void,
-            &self.d_mel_cos.ptr as *const _ as *mut c_void,
-            &self.d_mel_sin.ptr as *const _ as *mut c_void,
+            &mel_win_ptr as *const _ as *mut c_void,
+            &self.d_mel_tw.ptr as *const _ as *mut c_void,
             &mel_filters_ptr as *const _ as *mut c_void,
+            &self.d_mel_bin_range.ptr as *const _ as *mut c_void,
             &self.d_mel.ptr as *const _ as *mut c_void,
             &self.d_state.ptr as *const _ as *mut c_void,
             &preemph as *const _ as *mut c_void,
@@ -1043,8 +1251,8 @@ impl CudaBackend {
             unsafe {
                 (self.drv.cuLaunchKernel)(
                     self.kernels.mel_frames,
-                    max_t.div_ceil(8) as u32, 1, 1,
-                    256, 1, 1,
+                    max_t.div_ceil(4) as u32, 1, 1,
+                    128, 1, 1,
                     0, self.stream, p_mel.as_mut_ptr(), std::ptr::null_mut(),
                 )
             },
@@ -1062,7 +1270,7 @@ impl CudaBackend {
             unsafe {
                 (self.drv.cuLaunchKernel)(
                     self.kernels.mel_stats,
-                    bins as u32, 1, 1,
+                    bins.div_ceil(32) as u32, 1, 1,
                     256, 1, 1,
                     0, self.stream, p_stats.as_mut_ptr(), std::ptr::null_mut(),
                 )
@@ -1070,8 +1278,8 @@ impl CudaBackend {
             "mel_stats",
         )?;
 
-        // 2. Subsampler
-        let w0 = self.w_ptr("sub.conv0.w")?;
+        // 2. Subsampler (transposed [9][256] weights + 4 freq outputs/thread)
+        let w0 = self.d_conv_w.ptr + self.sub_conv0_w_off;
         let b0 = self.w_ptr("sub.conv0.b")?;
         let sc_i = sub_ch as i32;
         let bins_i = bins as i32;
@@ -1089,7 +1297,7 @@ impl CudaBackend {
             unsafe {
                 (self.drv.cuLaunchKernel)(
                     self.kernels.sub_conv0,
-                    sub_ch.div_ceil(256) as u32, (bins / 2) as u32, max_t1 as u32,
+                    1, (bins / 2).div_ceil(4) as u32, max_t1 as u32,
                     256, 1, 1,
                     0, self.stream, p_c0.as_mut_ptr(), std::ptr::null_mut(),
                 )
@@ -1097,8 +1305,8 @@ impl CudaBackend {
             "sub_conv0",
         )?;
 
-        let launch_sub_dw = |in_p: CUdeviceptr, out_p: CUdeviceptr, stage: i32, max_to: usize, fi: usize, wn: &str, bn: &str| -> Result<()> {
-            let wp = self.w_ptr(wn)?;
+        let launch_sub_dw = |in_p: CUdeviceptr, out_p: CUdeviceptr, stage: i32, max_to: usize, fi: usize, w_off: u64, bn: &str| -> Result<()> {
+            let wp = self.d_conv_w.ptr + w_off;
             let bp = self.w_ptr(bn)?;
             let fi_i = fi as i32;
             let mut p: [*mut c_void; 8] = [
@@ -1115,7 +1323,7 @@ impl CudaBackend {
                 unsafe {
                     (self.drv.cuLaunchKernel)(
                         self.kernels.sub_dw,
-                        sub_ch.div_ceil(256) as u32, (fi / 2) as u32, max_to as u32,
+                        1, (fi / 2).div_ceil(4) as u32, max_to as u32,
                         256, 1, 1,
                         0, self.stream, p.as_mut_ptr(), std::ptr::null_mut(),
                     )
@@ -1124,9 +1332,9 @@ impl CudaBackend {
             )
         };
 
-        launch_sub_dw(self.d_sub0.ptr, self.d_sub1.ptr, 1, max_t2, bins / 2, "sub.dw1.w", "sub.dw1.b")?;
+        launch_sub_dw(self.d_sub0.ptr, self.d_sub1.ptr, 1, max_t2, bins / 2, self.sub_dw1_w_off, "sub.dw1.b")?;
         self.launch_gemm(self.d_sub1.ptr, "sub.pw1.w", Some("sub.pw1.b"), self.d_sub1p.ptr, max_t2 * (bins / 4), 1, (bins / 4) as i32, sub_ch, sub_ch, EPI_SILU, 1.0)?;
-        launch_sub_dw(self.d_sub1p.ptr, self.d_sub2.ptr, 2, bucket_t3, bins / 4, "sub.dw2.w", "sub.dw2.b")?;
+        launch_sub_dw(self.d_sub1p.ptr, self.d_sub2.ptr, 2, bucket_t3, bins / 4, self.sub_dw2_w_off, "sub.dw2.b")?;
         self.launch_gemm(self.d_sub2.ptr, "sub.pw2.w", Some("sub.pw2.b"), self.d_sub2p.ptr, bucket_t3 * (bins / 8), 0, (bins / 8) as i32, sub_ch, sub_ch, EPI_SILU, 1.0)?;
         self.launch_gemm(self.d_sub2p.ptr, "sub.out.w", Some("sub.out.b"), self.d_x.ptr, bucket_t3, 0, 1, d, ec.sub_freq_out * sub_ch, EPI_FLOAT, 1.0)?;
 
@@ -1148,7 +1356,7 @@ impl CudaBackend {
             self.launch_norm_rope(
                 self.d_qkv.ptr, hd, bucket_t3, 3 * d, ec.heads, ec.heads, 0, d,
                 Some(&format!("{o}attn.qn")), &format!("{o}attn.kn"),
-                self.d_enc_cos.ptr, self.d_enc_sin.ptr, true, eps,
+                self.d_enc_cossin.ptr, true, eps,
             )?;
             if self.sm_major >= 8 && (hd == 96 || hd == 160) {
                 let func = if hd == 96 { self.kernels.attn_enc_96 } else { self.kernels.attn_enc_160 };
@@ -1193,7 +1401,7 @@ impl CudaBackend {
 
             self.launch_rmsnorm(self.d_x.ptr, &format!("{o}norm_conv"), self.d_xn.ptr, bucket_t3, d, eps)?;
             self.launch_gemm(self.d_xn.ptr, &format!("{o}conv.pw1.w"), Some(&format!("{o}conv.pw1.b")), self.d_g.ptr, bucket_t3, 0, 1, d, d, EPI_GLU, 1.0)?;
-            let dw_w = self.w_ptr(&format!("{o}conv.dw.w"))?;
+            let dw_w = self.d_conv_w.ptr + self.enc_dw_w_offs[i];
             let dw_b = self.w_ptr(&format!("{o}conv.dw.b"))?;
             let mut p_dw: [*mut c_void; 7] = [
                 &self.d_g.ptr as *const _ as *mut c_void,
@@ -1208,7 +1416,7 @@ impl CudaBackend {
                 unsafe {
                     (self.drv.cuLaunchKernel)(
                         self.kernels.dwconv_silu,
-                        d.div_ceil(256) as u32, bucket_t3 as u32, 1,
+                        d.div_ceil(256) as u32, bucket_t3.div_ceil(4) as u32, 1,
                         256, 1, 1,
                         0, self.stream, p_dw.as_mut_ptr(), std::ptr::null_mut(),
                     )
@@ -1224,20 +1432,55 @@ impl CudaBackend {
 
         self.launch_rmsnorm(self.d_x.ptr, "enc.out_norm", self.d_enc.ptr, bucket_t3, d, eps)?;
 
-        // 4. Cross-attention K/V once per clip
+        // 4. Merged Cross-attention K/V once per clip (1 GEMM into dead d_sub0 + 1 fused norm/transpose -> head-first layout)
         let ckv_heads = dc.cross_kv_heads();
         let ckv_dim = ckv_heads * dc.head_dim;
         let dec_eps = dc.eps as f32;
-        for i in 0..dc.layers {
-            let off = (i * self.max_t3 * 2 * ckv_dim * 2) as u64;
-            let dst = self.d_cross_kv.ptr + off;
-            self.launch_gemm(self.d_enc.ptr, &format!("dec.{i}.cross.kv.w"), None, dst, bucket_t3, 0, 1, 2 * ckv_dim, d, EPI_STORE, 1.0)?;
-            self.launch_norm_rope(
-                dst, dc.head_dim, bucket_t3, 2 * ckv_dim, 0, ckv_heads, 0, 0,
-                None, &format!("dec.{i}.cross.kn"),
-                self.d_dec_cos.ptr, self.d_dec_sin.ptr, false, dec_eps,
-            )?;
-        }
+        self.launch_gemm_ptr(
+            self.d_enc.ptr,
+            self.d_cross_kv_w.ptr,
+            self.d_weights.ptr,
+            0,
+            self.d_sub0.ptr,
+            bucket_t3,
+            0,
+            1,
+            dc.layers * 2 * ckv_dim,
+            d,
+            EPI_STORE,
+            1.0,
+        )?;
+        let max_t3_i = self.max_t3 as i32;
+        let l_dec_i = dc.layers as i32;
+        let ckvh_i = ckv_heads as i32;
+        let mut p_ckv: [*mut c_void; 8] = [
+            &self.d_sub0.ptr as *const _ as *mut c_void,
+            &self.d_cross_kn_w.ptr as *const _ as *mut c_void,
+            &self.d_cross_kv.ptr as *const _ as *mut c_void,
+            &self.d_state.ptr as *const _ as *mut c_void,
+            &max_t3_i as *const _ as *mut c_void,
+            &l_dec_i as *const _ as *mut c_void,
+            &ckvh_i as *const _ as *mut c_void,
+            &dec_eps as *const _ as *mut c_void,
+        ];
+        self.drv.check(
+            unsafe {
+                (self.drv.cuLaunchKernel)(
+                    self.kernels.cross_kv_norm_transpose,
+                    bucket_t3 as u32,
+                    dc.layers as u32,
+                    1,
+                    (32 * ckv_heads) as u32,
+                    1,
+                    1,
+                    0,
+                    self.stream,
+                    p_ckv.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            },
+            "cross_kv_norm_transpose",
+        )?;
         Ok(())
     }
 
@@ -1267,7 +1510,7 @@ impl CudaBackend {
         )
     }
 
-    fn encode_decoder_steps(&self, count: usize, first_rows: usize) -> Result<()> {
+    fn encode_decoder_steps(&self, count: usize, first_rows: usize, cond_handle: Option<CUgraphConditionalHandle>) -> Result<()> {
         let dc = &self.model.config.decoder;
         let dd = dc.dim;
         let heads = dc.heads;
@@ -1278,7 +1521,7 @@ impl CudaBackend {
         let heads_i = heads as i32;
         let kvh_i = kv_heads as i32;
         let ckvh_i = ckv_heads as i32;
-        let vocab_i = dc.vocab as i32;
+        let max_t3_i = self.max_t3 as i32;
         let dd_i = dd as i32;
 
         for step in 0..count {
@@ -1287,12 +1530,11 @@ impl CudaBackend {
             for l in &self.dec_layers {
                 self.launch_gemv(l.qkv, self.d_xd.ptr, self.d_dqkv.ptr, qkv_n, dd, rows, l.input_norm)?;
                 if rows == 1 {
-                    let mut p: [*mut c_void; 12] = [
+                    let mut p: [*mut c_void; 11] = [
                         &self.d_dqkv.ptr as *const _ as *mut c_void,
                         &l.q_norm as *const _ as *mut c_void,
                         &l.k_norm as *const _ as *mut c_void,
-                        &self.d_dec_cos.ptr as *const _ as *mut c_void,
-                        &self.d_dec_sin.ptr as *const _ as *mut c_void,
+                        &self.d_dec_cossin.ptr as *const _ as *mut c_void,
                         &l.cache_k as *const _ as *mut c_void,
                         &l.cache_v as *const _ as *mut c_void,
                         &self.d_state.ptr as *const _ as *mut c_void,
@@ -1313,12 +1555,11 @@ impl CudaBackend {
                         "dec_self_attn_one",
                     )?;
                 } else {
-                    let mut p_prep: [*mut c_void; 12] = [
+                    let mut p_prep: [*mut c_void; 11] = [
                         &self.d_dqkv.ptr as *const _ as *mut c_void,
                         &l.q_norm as *const _ as *mut c_void,
                         &l.k_norm as *const _ as *mut c_void,
-                        &self.d_dec_cos.ptr as *const _ as *mut c_void,
-                        &self.d_dec_sin.ptr as *const _ as *mut c_void,
+                        &self.d_dec_cossin.ptr as *const _ as *mut c_void,
                         &l.cache_k as *const _ as *mut c_void,
                         &l.cache_v as *const _ as *mut c_void,
                         &self.d_state.ptr as *const _ as *mut c_void,
@@ -1353,7 +1594,7 @@ impl CudaBackend {
                             (self.drv.cuLaunchKernel)(
                                 self.kernels.dec_self_attn,
                                 heads as u32, rows as u32, 1,
-                                DA_THREADS, 1, 1,
+                                DA_THREADS_SELF_PROMPT, 1, 1,
                                 0, self.stream, p_sa.as_mut_ptr(), std::ptr::null_mut(),
                             )
                         },
@@ -1364,7 +1605,7 @@ impl CudaBackend {
                 self.launch_gemv(l.self_o, self.d_dah.ptr, self.d_xd.ptr, dd, dd, rows, 0)?;
                 self.launch_gemv(l.cross_q, self.d_xd.ptr, self.d_dq.ptr, dd, dd, rows, l.cross_norm)?;
 
-                let mut p_ca: [*mut c_void; 8] = [
+                let mut p_ca: [*mut c_void; 9] = [
                     &self.d_dq.ptr as *const _ as *mut c_void,
                     &l.cross_q_norm as *const _ as *mut c_void,
                     &l.cross_kv as *const _ as *mut c_void,
@@ -1373,6 +1614,7 @@ impl CudaBackend {
                     &eps as *const _ as *mut c_void,
                     &heads_i as *const _ as *mut c_void,
                     &ckvh_i as *const _ as *mut c_void,
+                    &max_t3_i as *const _ as *mut c_void,
                 ];
                 self.drv.check(
                     unsafe {
@@ -1392,34 +1634,58 @@ impl CudaBackend {
             }
 
             let x_last_ptr = self.d_xd.ptr + ((rows - 1) * dd * 4) as u64;
-            self.launch_gemv(self.dec_head, x_last_ptr, self.d_logits.ptr, dc.vocab, dd, 1, self.dec_final_norm_ptr)?;
+            let num_pairs = self.launch_gemv(self.dec_head, x_last_ptr, self.d_logits.ptr, dc.vocab, dd, 1, self.dec_final_norm_ptr)? as i32;
 
-            let mut p_next: [*mut c_void; 8] = [
-                &self.d_logits.ptr as *const _ as *mut c_void,
-                &self.d_tokens.ptr as *const _ as *mut c_void,
-                &self.d_state.ptr as *const _ as *mut c_void,
-                &self.h_done.dev as *const _ as *mut c_void,
-                &vocab_i as *const _ as *mut c_void,
-                &dd_i as *const _ as *mut c_void,
-                &self.dec_embed_ptr as *const _ as *mut c_void,
-                &self.d_xd.ptr as *const _ as *mut c_void,
-            ];
-            self.drv.check(
-                unsafe {
-                    (self.drv.cuLaunchKernel)(
-                        self.kernels.dec_next,
-                        1, 1, 1,
-                        1024, 1, 1,
-                        0, self.stream, p_next.as_mut_ptr(), std::ptr::null_mut(),
-                    )
-                },
-                "dec_next",
-            )?;
+            if let (Some(handle), Some(cond_fn)) = (cond_handle, self.kernels.dec_next_cond) {
+                let mut p_next: [*mut c_void; 8] = [
+                    &self.d_logits.ptr as *const _ as *mut c_void,
+                    &self.d_tokens.ptr as *const _ as *mut c_void,
+                    &self.d_state.ptr as *const _ as *mut c_void,
+                    &handle as *const _ as *mut c_void,
+                    &num_pairs as *const _ as *mut c_void,
+                    &dd_i as *const _ as *mut c_void,
+                    &self.dec_embed_ptr as *const _ as *mut c_void,
+                    &self.d_xd.ptr as *const _ as *mut c_void,
+                ];
+                self.drv.check(
+                    unsafe {
+                        (self.drv.cuLaunchKernel)(
+                            cond_fn,
+                            1, 1, 1,
+                            256, 1, 1,
+                            0, self.stream, p_next.as_mut_ptr(), std::ptr::null_mut(),
+                        )
+                    },
+                    "dec_next_cond",
+                )?;
+            } else {
+                let mut p_next: [*mut c_void; 8] = [
+                    &self.d_logits.ptr as *const _ as *mut c_void,
+                    &self.d_tokens.ptr as *const _ as *mut c_void,
+                    &self.d_state.ptr as *const _ as *mut c_void,
+                    &self.h_done.dev as *const _ as *mut c_void,
+                    &num_pairs as *const _ as *mut c_void,
+                    &dd_i as *const _ as *mut c_void,
+                    &self.dec_embed_ptr as *const _ as *mut c_void,
+                    &self.d_xd.ptr as *const _ as *mut c_void,
+                ];
+                self.drv.check(
+                    unsafe {
+                        (self.drv.cuLaunchKernel)(
+                            self.kernels.dec_next,
+                            1, 1, 1,
+                            256, 1, 1,
+                            0, self.stream, p_next.as_mut_ptr(), std::ptr::null_mut(),
+                        )
+                    },
+                    "dec_next",
+                )?;
+            }
         }
         Ok(())
     }
 
-    fn capture_graph<F: FnOnce() -> Result<()>>(&self, f: F) -> Result<CUgraphExec> {
+    fn capture_raw_graph<F: FnOnce() -> Result<()>>(&self, f: F) -> Result<CUgraph> {
         self.drv.check(
             unsafe { (self.drv.cuStreamBeginCapture_v2)(self.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) },
             "cuStreamBeginCapture",
@@ -1429,11 +1695,157 @@ impl CudaBackend {
         let end_rc = unsafe { (self.drv.cuStreamEndCapture)(self.stream, &mut graph) };
         cap_res?;
         self.drv.check(end_rc, "cuStreamEndCapture")?;
+        Ok(graph)
+    }
 
+    fn capture_graph<F: FnOnce() -> Result<()>>(&self, f: F) -> Result<CUgraphExec> {
+        let graph = self.capture_raw_graph(f)?;
         let mut exec: CUgraphExec = std::ptr::null_mut();
         let inst_rc = unsafe { (self.drv.cuGraphInstantiateWithFlags)(&mut exec, graph, 0) };
         unsafe { (self.drv.cuGraphDestroy)(graph) };
         self.drv.check(inst_rc, "cuGraphInstantiateWithFlags")?;
+        Ok(exec)
+    }
+
+    /// Captures the ENTIRE autoregressive decode (prompt prefill -> GPU-side WHILE conditional loop until EOS/maxLen)
+    /// into ONE executable CUDA Graph: zero wasted idle steps, zero CPU polling between tokens!
+    fn capture_dec_loop_graph(&self, prompt_len: usize) -> Result<CUgraphExec> {
+        let cu_graph_create = self.drv.cuGraphCreate.ok_or_else(|| Error::BackendUnavailable("no cuGraphCreate".into()))?;
+        let cu_cond_create = self.drv.cuGraphConditionalHandleCreate.ok_or_else(|| Error::BackendUnavailable("no cuGraphConditionalHandleCreate".into()))?;
+        let cu_add_node = self.drv.cuGraphAddNode.ok_or_else(|| Error::BackendUnavailable("no cuGraphAddNode".into()))?;
+        let cu_add_child = self.drv.cuGraphAddChildGraphNode.ok_or_else(|| Error::BackendUnavailable("no cuGraphAddChildGraphNode".into()))?;
+        let cu_cap_to = self.drv.cuStreamBeginCaptureToGraph.ok_or_else(|| Error::BackendUnavailable("no cuStreamBeginCaptureToGraph".into()))?;
+
+        let mut outer: CUgraph = std::ptr::null_mut();
+        self.drv.check(unsafe { cu_graph_create(&mut outer, 0) }, "cuGraphCreate")?;
+
+        let mut handle: CUgraphConditionalHandle = 0;
+        let rc = unsafe { cu_cond_create(&mut handle, outer, self.ctx, 1, CU_GRAPH_COND_ASSIGN_DEFAULT) };
+        if rc != CUDA_SUCCESS {
+            unsafe { (self.drv.cuGraphDestroy)(outer) };
+            self.drv.check(rc, "cuGraphConditionalHandleCreate")?;
+        }
+
+        // Node 1: prompt embed + prompt decode step (clears handle if token 0 is already EOS)
+        let prompt_g = match self.capture_raw_graph(|| {
+            self.encode_prompt_embed(prompt_len)?;
+            self.encode_decoder_steps(1, prompt_len, Some(handle))
+        }) {
+            Ok(g) => g,
+            Err(e) => {
+                unsafe { (self.drv.cuGraphDestroy)(outer) };
+                return Err(e);
+            }
+        };
+        let mut prompt_node: CUgraphNode = std::ptr::null_mut();
+        let rc_child = unsafe { cu_add_child(&mut prompt_node, outer, std::ptr::null(), 0, prompt_g) };
+        unsafe { (self.drv.cuGraphDestroy)(prompt_g) };
+        if rc_child != CUDA_SUCCESS {
+            unsafe { (self.drv.cuGraphDestroy)(outer) };
+            self.drv.check(rc_child, "cuGraphAddChildGraphNode")?;
+        }
+
+        // Node 2: WHILE conditional node depending on prompt_node
+        let mut node_params = CUgraphNodeParamsConditional {
+            node_type: CU_GRAPH_NODE_TYPE_CONDITIONAL,
+            reserved0: [0; 3],
+            conditional: CUDA_CONDITIONAL_NODE_PARAMS {
+                handle,
+                node_type: CU_GRAPH_COND_TYPE_WHILE,
+                size: 1,
+                ph_graph_out: std::ptr::null_mut(),
+                ctx: self.ctx,
+            },
+            pad: [0; 232 - std::mem::size_of::<CUDA_CONDITIONAL_NODE_PARAMS>()],
+            reserved2: 0,
+        };
+        let mut cond_node: CUgraphNode = std::ptr::null_mut();
+        let deps = [prompt_node];
+        let rc_cond = unsafe { cu_add_node(&mut cond_node, outer, deps.as_ptr(), deps.len(), &mut node_params) };
+        if rc_cond != CUDA_SUCCESS {
+            unsafe { (self.drv.cuGraphDestroy)(outer) };
+            self.drv.check(rc_cond, "cuGraphAddNode(WHILE)")?;
+        }
+        let body_graph = unsafe { *node_params.conditional.ph_graph_out };
+
+        // Capture 1 single-token decode step directly into body_graph
+        let rc_begin = unsafe {
+            cu_cap_to(self.stream, body_graph, std::ptr::null(), std::ptr::null(), 0, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        };
+        if rc_begin != CUDA_SUCCESS {
+            unsafe { (self.drv.cuGraphDestroy)(outer) };
+            self.drv.check(rc_begin, "cuStreamBeginCaptureToGraph")?;
+        }
+        let body_res = self.encode_decoder_steps(1, 1, Some(handle));
+        let mut out_body: CUgraph = std::ptr::null_mut();
+        let rc_end = unsafe { (self.drv.cuStreamEndCapture)(self.stream, &mut out_body) };
+        if body_res.is_err() || rc_end != CUDA_SUCCESS {
+            unsafe { (self.drv.cuGraphDestroy)(outer) };
+            body_res?;
+            self.drv.check(rc_end, "cuStreamEndCapture(WHILE body)")?;
+        }
+
+        let mut exec: CUgraphExec = std::ptr::null_mut();
+        let inst_rc = unsafe { (self.drv.cuGraphInstantiateWithFlags)(&mut exec, outer, 0) };
+        unsafe { (self.drv.cuGraphDestroy)(outer) };
+        self.drv.check(inst_rc, "cuGraphInstantiateWithFlags(dec_loop)")?;
+        Ok(exec)
+    }
+
+    /// Standalone WHILE conditional graph (1 single-token step per iteration) for stepbench timing.
+    fn capture_while_step_graph(&self) -> Result<CUgraphExec> {
+        let cu_graph_create = self.drv.cuGraphCreate.ok_or_else(|| Error::BackendUnavailable("no cuGraphCreate".into()))?;
+        let cu_cond_create = self.drv.cuGraphConditionalHandleCreate.ok_or_else(|| Error::BackendUnavailable("no cuGraphConditionalHandleCreate".into()))?;
+        let cu_add_node = self.drv.cuGraphAddNode.ok_or_else(|| Error::BackendUnavailable("no cuGraphAddNode".into()))?;
+        let cu_cap_to = self.drv.cuStreamBeginCaptureToGraph.ok_or_else(|| Error::BackendUnavailable("no cuStreamBeginCaptureToGraph".into()))?;
+
+        let mut outer: CUgraph = std::ptr::null_mut();
+        self.drv.check(unsafe { cu_graph_create(&mut outer, 0) }, "cuGraphCreate")?;
+        let mut handle: CUgraphConditionalHandle = 0;
+        let rc = unsafe { cu_cond_create(&mut handle, outer, self.ctx, 1, CU_GRAPH_COND_ASSIGN_DEFAULT) };
+        if rc != CUDA_SUCCESS {
+            unsafe { (self.drv.cuGraphDestroy)(outer) };
+            self.drv.check(rc, "cuGraphConditionalHandleCreate")?;
+        }
+        let mut node_params = CUgraphNodeParamsConditional {
+            node_type: CU_GRAPH_NODE_TYPE_CONDITIONAL,
+            reserved0: [0; 3],
+            conditional: CUDA_CONDITIONAL_NODE_PARAMS {
+                handle,
+                node_type: CU_GRAPH_COND_TYPE_WHILE,
+                size: 1,
+                ph_graph_out: std::ptr::null_mut(),
+                ctx: self.ctx,
+            },
+            pad: [0; 232 - std::mem::size_of::<CUDA_CONDITIONAL_NODE_PARAMS>()],
+            reserved2: 0,
+        };
+        let mut cond_node: CUgraphNode = std::ptr::null_mut();
+        let rc_cond = unsafe { cu_add_node(&mut cond_node, outer, std::ptr::null(), 0, &mut node_params) };
+        if rc_cond != CUDA_SUCCESS {
+            unsafe { (self.drv.cuGraphDestroy)(outer) };
+            self.drv.check(rc_cond, "cuGraphAddNode(WHILE)")?;
+        }
+        let body_graph = unsafe { *node_params.conditional.ph_graph_out };
+        let rc_begin = unsafe {
+            cu_cap_to(self.stream, body_graph, std::ptr::null(), std::ptr::null(), 0, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        };
+        if rc_begin != CUDA_SUCCESS {
+            unsafe { (self.drv.cuGraphDestroy)(outer) };
+            self.drv.check(rc_begin, "cuStreamBeginCaptureToGraph")?;
+        }
+        let body_res = self.encode_decoder_steps(1, 1, Some(handle));
+        let mut out_body: CUgraph = std::ptr::null_mut();
+        let rc_end = unsafe { (self.drv.cuStreamEndCapture)(self.stream, &mut out_body) };
+        if body_res.is_err() || rc_end != CUDA_SUCCESS {
+            unsafe { (self.drv.cuGraphDestroy)(outer) };
+            body_res?;
+            self.drv.check(rc_end, "cuStreamEndCapture(while_step)")?;
+        }
+        let mut exec: CUgraphExec = std::ptr::null_mut();
+        let inst_rc = unsafe { (self.drv.cuGraphInstantiateWithFlags)(&mut exec, outer, 0) };
+        unsafe { (self.drv.cuGraphDestroy)(outer) };
+        self.drv.check(inst_rc, "cuGraphInstantiateWithFlags(while_step)")?;
         Ok(exec)
     }
 
@@ -1444,12 +1856,12 @@ impl CudaBackend {
     fn capture_prompt_graph(&self, prompt_len: usize) -> Result<CUgraphExec> {
         self.capture_graph(|| {
             self.encode_prompt_embed(prompt_len)?;
-            self.encode_decoder_steps(1, prompt_len)
+            self.encode_decoder_steps(1, prompt_len, None)
         })
     }
 
     fn capture_decoder_graph(&self, steps: usize, first_rows: usize) -> Result<CUgraphExec> {
-        self.capture_graph(|| self.encode_decoder_steps(steps, first_rows))
+        self.capture_graph(|| self.encode_decoder_steps(steps, first_rows, None))
     }
 
     fn host_done(&self) -> i32 {
@@ -1539,58 +1951,85 @@ impl Backend for CudaBackend {
         self.drv.check(unsafe { (self.drv.cuGraphLaunch)(enc_graph, self.stream) }, "graph_encoder")?;
         self.drv.check(unsafe { (self.drv.cuEventRecord)(self.ev_enc, self.stream) }, "ev_enc")?;
 
-        // Launch prompt embed + prompt decode step as ONE CUDA Graph
-        let prompt_graph = match self.graph_prompt {
-            Some((len, g)) if len == prompt.len() => g,
-            old => {
-                if let Some((_, g)) = old {
-                    unsafe { (self.drv.cuGraphExecDestroy)(g) };
+        // Launch the ENTIRE decoder (prompt prefill + autoregressive WHILE loop until EOS/maxLen) as ONE CUDA Graph!
+        let mut used_cond_loop = false;
+        let mut encoded_steps = 0usize;
+        if self.kernels.dec_next_cond.is_some() {
+            let loop_graph = match self.graph_dec_loop {
+                Some((len, g)) if len == prompt.len() => Some(g),
+                old => {
+                    if let Some((_, g)) = old {
+                        unsafe { (self.drv.cuGraphExecDestroy)(g) };
+                        self.graph_dec_loop = None;
+                    }
+                    match self.capture_dec_loop_graph(prompt.len()) {
+                        Ok(g) => {
+                            self.graph_dec_loop = Some((prompt.len(), g));
+                            Some(g)
+                        }
+                        Err(_) => None,
+                    }
                 }
-                let g = self.capture_prompt_graph(prompt.len())?;
-                self.graph_prompt = Some((prompt.len(), g));
-                g
+            };
+            if let Some(g) = loop_graph {
+                self.drv.check(unsafe { (self.drv.cuGraphLaunch)(g, self.stream) }, "graph_dec_loop")?;
+                used_cond_loop = true;
             }
-        };
-        self.drv.check(unsafe { (self.drv.cuGraphLaunch)(prompt_graph, self.stream) }, "graph_prompt")?;
-
-        let max_steps = self.model.config.max_length - prompt.len();
-        let estimate = (1 + ((audio.len() as f64 / 16000.0) * 3.2) as usize).min(max_steps);
-        let mut encoded_steps = 1usize;
-
-        while encoded_steps + 8 <= estimate && encoded_steps + 8 <= max_steps {
-            self.drv.check(unsafe { (self.drv.cuGraphLaunch)(self.graph_steps_8, self.stream) }, "graph_steps_8")?;
-            encoded_steps += 8;
-        }
-        while encoded_steps < estimate && encoded_steps + 4 <= max_steps {
-            self.drv.check(unsafe { (self.drv.cuGraphLaunch)(self.graph_steps_4, self.stream) }, "graph_steps_4")?;
-            encoded_steps += 4;
         }
 
-        // Double-buffered CUDA Event pipelining: always keep 1 batch running on GPU while checking the prior batch
-        let mut slot = 0usize;
-        self.drv.check(unsafe { (self.drv.cuEventRecord)(self.ev_batch[slot], self.stream) }, "ev_batch")?;
-        let mut inflight = 1usize;
-        while encoded_steps < max_steps {
-            if self.host_done() != 0 {
-                break;
+        if !used_cond_loop {
+            // Fallback for older CUDA (< 12.4) drivers without conditional graph nodes
+            let prompt_graph = match self.graph_prompt {
+                Some((len, g)) if len == prompt.len() => g,
+                old => {
+                    if let Some((_, g)) = old {
+                        unsafe { (self.drv.cuGraphExecDestroy)(g) };
+                    }
+                    let g = self.capture_prompt_graph(prompt.len())?;
+                    self.graph_prompt = Some((prompt.len(), g));
+                    g
+                }
+            };
+            self.drv.check(unsafe { (self.drv.cuGraphLaunch)(prompt_graph, self.stream) }, "graph_prompt")?;
+
+            let max_steps = self.model.config.max_length - prompt.len();
+            let estimate = (1 + ((audio.len() as f64 / 16000.0) * 3.2) as usize).min(max_steps);
+            encoded_steps = 1;
+
+            while encoded_steps + 8 <= estimate && encoded_steps + 8 <= max_steps {
+                self.drv.check(unsafe { (self.drv.cuGraphLaunch)(self.graph_steps_8, self.stream) }, "graph_steps_8")?;
+                encoded_steps += 8;
             }
-            if encoded_steps + 4 <= max_steps {
+            while encoded_steps < estimate && encoded_steps + 4 <= max_steps {
                 self.drv.check(unsafe { (self.drv.cuGraphLaunch)(self.graph_steps_4, self.stream) }, "graph_steps_4")?;
                 encoded_steps += 4;
-            } else {
-                let rem = max_steps - encoded_steps;
-                self.encode_decoder_steps(rem, 1)?;
-                encoded_steps += rem;
             }
-            slot ^= 1;
+
+            let mut slot = 0usize;
             self.drv.check(unsafe { (self.drv.cuEventRecord)(self.ev_batch[slot], self.stream) }, "ev_batch")?;
-            inflight += 1;
-            if inflight >= 2 {
-                let prev = slot ^ 1;
-                self.drv.check(unsafe { (self.drv.cuEventSynchronize)(self.ev_batch[prev]) }, "ev_batch sync")?;
-                inflight -= 1;
+            let mut inflight = 1usize;
+            while encoded_steps < max_steps {
                 if self.host_done() != 0 {
                     break;
+                }
+                if encoded_steps + 4 <= max_steps {
+                    self.drv.check(unsafe { (self.drv.cuGraphLaunch)(self.graph_steps_4, self.stream) }, "graph_steps_4")?;
+                    encoded_steps += 4;
+                } else {
+                    let rem = max_steps - encoded_steps;
+                    self.encode_decoder_steps(rem, 1, None)?;
+                    encoded_steps += rem;
+                }
+                slot ^= 1;
+                self.drv.check(unsafe { (self.drv.cuEventRecord)(self.ev_batch[slot], self.stream) }, "ev_batch")?;
+                inflight += 1;
+                if inflight >= 2 {
+                    let prev = slot ^ 1;
+                    self.drv.check(unsafe { (self.drv.cuEventSynchronize)(self.ev_batch[prev]) }, "ev_batch sync")?;
+                    inflight -= 1;
+                    if self.host_done() != 0 {
+                        break;
+                    }
                 }
             }
         }
@@ -1612,6 +2051,9 @@ impl Backend for CudaBackend {
         let final_state = unsafe { *(self.h_state.host as *const RunState) };
         let count = ((final_state.pos + 2) as usize).min(self.model.config.max_length);
         let gen_len = count.saturating_sub(prompt.len());
+        if used_cond_loop {
+            encoded_steps = gen_len;
+        }
         let mut token_ids = vec![0i32; gen_len];
         if gen_len > 0 {
             self.drv.check(
@@ -1649,6 +2091,38 @@ impl Backend for CudaBackend {
 
     fn step_cost(&mut self, steps: usize, enc_frames: usize, idle: bool) -> Result<f64> {
         self.drv.check(unsafe { (self.drv.cuCtxSetCurrent)(self.ctx) }, "cuCtxSetCurrent")?;
+        if let Some(gw) = self.graph_while_step {
+            if !idle {
+                let actual_steps = steps.min(self.model.config.max_length.saturating_sub(2)).max(1);
+                let st = RunState {
+                    pos: 0,
+                    done: 0,
+                    prompt_len: 1,
+                    max_len: (actual_steps + 1) as i32,
+                    eos: -1,
+                    enc_len: enc_frames as i32,
+                    ..Default::default()
+                };
+                unsafe {
+                    *(self.h_state.host as *mut RunState) = st;
+                    std::ptr::write_volatile(self.h_done.host as *mut i32, 0);
+                }
+                self.drv.check(
+                    unsafe { (self.drv.cuMemcpyHtoDAsync_v2)(self.d_state.ptr, self.h_state.host, std::mem::size_of::<RunState>(), self.stream) },
+                    "upload state",
+                )?;
+                self.drv.check(unsafe { (self.drv.cuEventRecord)(self.ev_start, self.stream) }, "ev_start")?;
+                self.drv.check(unsafe { (self.drv.cuGraphLaunch)(gw, self.stream) }, "graph_while_step")?;
+                self.drv.check(unsafe { (self.drv.cuEventRecord)(self.ev_end, self.stream) }, "ev_end")?;
+                self.drv.check(unsafe { (self.drv.cuStreamSynchronize)(self.stream) }, "step_cost sync")?;
+                let mut ms = 0.0f32;
+                unsafe { (self.drv.cuEventElapsedTime)(&mut ms, self.ev_start, self.ev_end) };
+                return Ok(ms as f64 / actual_steps as f64);
+            } else {
+                // Conditional WHILE exits immediately on EOS; idle steps never execute.
+                return Ok(0.0);
+            }
+        }
         let st = RunState {
             pos: 0,
             done: if idle { 1 } else { 0 },
@@ -1734,20 +2208,22 @@ impl Backend for CudaBackend {
         let eps = ec.eps as f32;
 
         timed("mel", &|| {
+            let mel_win_ptr = self.w_ptr("mel.window")?;
             let mel_filters_ptr = self.w_ptr("mel.filters")?;
             let preemph = mc.preemphasis as f32;
             let log_guard = mc.log_guard as f32;
-            let mut p_mel: [*mut c_void; 8] = [
+            let mut p_mel: [*mut c_void; 9] = [
                 &self.d_audio.ptr as *const _ as *mut c_void,
-                &self.d_mel_cos.ptr as *const _ as *mut c_void,
-                &self.d_mel_sin.ptr as *const _ as *mut c_void,
+                &mel_win_ptr as *const _ as *mut c_void,
+                &self.d_mel_tw.ptr as *const _ as *mut c_void,
                 &mel_filters_ptr as *const _ as *mut c_void,
+                &self.d_mel_bin_range.ptr as *const _ as *mut c_void,
                 &self.d_mel.ptr as *const _ as *mut c_void,
                 &self.d_state.ptr as *const _ as *mut c_void,
                 &preemph as *const _ as *mut c_void,
                 &log_guard as *const _ as *mut c_void,
             ];
-            self.drv.check(unsafe { (self.drv.cuLaunchKernel)(self.kernels.mel_frames, t_frames.div_ceil(8) as u32, 1, 1, 256, 1, 1, 0, self.stream, p_mel.as_mut_ptr(), std::ptr::null_mut()) }, "mel")?;
+            self.drv.check(unsafe { (self.drv.cuLaunchKernel)(self.kernels.mel_frames, t_frames.div_ceil(4) as u32, 1, 1, 128, 1, 1, 0, self.stream, p_mel.as_mut_ptr(), std::ptr::null_mut()) }, "mel")?;
             let norm_eps = mc.norm_eps as f32;
             let mut p_stats: [*mut c_void; 4] = [
                 &self.d_mel.ptr as *const _ as *mut c_void,
@@ -1755,11 +2231,11 @@ impl Backend for CudaBackend {
                 &self.d_state.ptr as *const _ as *mut c_void,
                 &norm_eps as *const _ as *mut c_void,
             ];
-            self.drv.check(unsafe { (self.drv.cuLaunchKernel)(self.kernels.mel_stats, bins as u32, 1, 1, 256, 1, 1, 0, self.stream, p_stats.as_mut_ptr(), std::ptr::null_mut()) }, "mel_stats")
+            self.drv.check(unsafe { (self.drv.cuLaunchKernel)(self.kernels.mel_stats, bins.div_ceil(32) as u32, 1, 1, 256, 1, 1, 0, self.stream, p_stats.as_mut_ptr(), std::ptr::null_mut()) }, "mel_stats")
         })?;
 
         timed("subsampler", &|| {
-            let w0 = self.w_ptr("sub.conv0.w")?;
+            let w0 = self.d_conv_w.ptr + self.sub_conv0_w_off;
             let b0 = self.w_ptr("sub.conv0.b")?;
             let sc_i = sub_ch as i32;
             let bins_i = bins as i32;
@@ -1768,12 +2244,12 @@ impl Backend for CudaBackend {
                 &self.d_sub0.ptr as *const _ as *mut c_void, &self.d_mel_stats.ptr as *const _ as *mut c_void,
                 &self.d_state.ptr as *const _ as *mut c_void, &sc_i as *const _ as *mut c_void, &bins_i as *const _ as *mut c_void,
             ];
-            self.drv.check(unsafe { (self.drv.cuLaunchKernel)(self.kernels.sub_conv0, sub_ch.div_ceil(256) as u32, (bins / 2) as u32, t1 as u32, 256, 1, 1, 0, self.stream, p_c0.as_mut_ptr(), std::ptr::null_mut()) }, "c0")?;
-            for &(in_p, out_p, stage, to, fi, wn, bn) in &[
-                (self.d_sub0.ptr, self.d_sub1.ptr, 1i32, t2, bins / 2, "sub.dw1.w", "sub.dw1.b"),
-                (self.d_sub1p.ptr, self.d_sub2.ptr, 2i32, t3, bins / 4, "sub.dw2.w", "sub.dw2.b"),
+            self.drv.check(unsafe { (self.drv.cuLaunchKernel)(self.kernels.sub_conv0, 1, (bins / 2).div_ceil(4) as u32, t1 as u32, 256, 1, 1, 0, self.stream, p_c0.as_mut_ptr(), std::ptr::null_mut()) }, "c0")?;
+            for &(in_p, out_p, stage, to, fi, w_off, bn) in &[
+                (self.d_sub0.ptr, self.d_sub1.ptr, 1i32, t2, bins / 2, self.sub_dw1_w_off, "sub.dw1.b"),
+                (self.d_sub1p.ptr, self.d_sub2.ptr, 2i32, t3, bins / 4, self.sub_dw2_w_off, "sub.dw2.b"),
             ] {
-                let wp = self.w_ptr(wn)?;
+                let wp = self.d_conv_w.ptr + w_off;
                 let bp = self.w_ptr(bn)?;
                 let fi_i = fi as i32;
                 let mut p: [*mut c_void; 8] = [
@@ -1781,7 +2257,7 @@ impl Backend for CudaBackend {
                     &out_p as *const _ as *mut c_void, &self.d_state.ptr as *const _ as *mut c_void,
                     &stage as *const _ as *mut c_void, &fi_i as *const _ as *mut c_void, &sc_i as *const _ as *mut c_void,
                 ];
-                self.drv.check(unsafe { (self.drv.cuLaunchKernel)(self.kernels.sub_dw, sub_ch.div_ceil(256) as u32, (fi / 2) as u32, to as u32, 256, 1, 1, 0, self.stream, p.as_mut_ptr(), std::ptr::null_mut()) }, "dw")?;
+                self.drv.check(unsafe { (self.drv.cuLaunchKernel)(self.kernels.sub_dw, 1, (fi / 2).div_ceil(4) as u32, to as u32, 256, 1, 1, 0, self.stream, p.as_mut_ptr(), std::ptr::null_mut()) }, "dw")?;
                 if stage == 1 {
                     self.launch_gemm(self.d_sub1.ptr, "sub.pw1.w", Some("sub.pw1.b"), self.d_sub1p.ptr, t2 * (bins / 4), 1, (bins / 4) as i32, sub_ch, sub_ch, EPI_SILU, 1.0)?;
                 } else {
@@ -1802,7 +2278,7 @@ impl Backend for CudaBackend {
             timed("enc gemm ff_down", &|| self.launch_gemm(self.d_h.ptr, &format!("{o}ff1.down.w"), Some(&format!("{o}ff1.down.b")), self.d_x.ptr, t3, 0, 1, d, f, EPI_RESIDUAL, 0.5))?;
             timed("enc rmsnorm", &|| self.launch_rmsnorm(self.d_x.ptr, &format!("{o}norm_self_att"), self.d_xn.ptr, t3, d, eps))?;
             timed("enc gemm qkv", &|| self.launch_gemm(self.d_xn.ptr, &format!("{o}attn.qkv.w"), None, self.d_qkv.ptr, t3, 0, 1, 3 * d, d, EPI_STORE, 1.0))?;
-            timed("enc qk_rope", &|| self.launch_norm_rope(self.d_qkv.ptr, hd, t3, 3 * d, ec.heads, ec.heads, 0, d, Some(&format!("{o}attn.qn")), &format!("{o}attn.kn"), self.d_enc_cos.ptr, self.d_enc_sin.ptr, true, eps))?;
+            timed("enc qk_rope", &|| self.launch_norm_rope(self.d_qkv.ptr, hd, t3, 3 * d, ec.heads, ec.heads, 0, d, Some(&format!("{o}attn.qn")), &format!("{o}attn.kn"), self.d_enc_cossin.ptr, true, eps))?;
             timed("enc attn", &|| {
                 if self.sm_major >= 8 && (hd == 96 || hd == 160) {
                     let func = if hd == 96 { self.kernels.attn_enc_96 } else { self.kernels.attn_enc_160 };
@@ -1823,13 +2299,13 @@ impl Backend for CudaBackend {
             timed("enc rmsnorm", &|| self.launch_rmsnorm(self.d_x.ptr, &format!("{o}norm_conv"), self.d_xn.ptr, t3, d, eps))?;
             timed("enc gemm conv_pw1", &|| self.launch_gemm(self.d_xn.ptr, &format!("{o}conv.pw1.w"), Some(&format!("{o}conv.pw1.b")), self.d_g.ptr, t3, 0, 1, d, d, EPI_GLU, 1.0))?;
             timed("enc dwconv", &|| {
-                let dw_w = self.w_ptr(&format!("{o}conv.dw.w"))?;
+                let dw_w = self.d_conv_w.ptr + self.enc_dw_w_offs[i];
                 let dw_b = self.w_ptr(&format!("{o}conv.dw.b"))?;
                 let mut p_dw: [*mut c_void; 7] = [
                     &self.d_g.ptr as *const _ as *mut c_void, &dw_w as *const _ as *mut c_void, &dw_b as *const _ as *mut c_void,
                     &self.d_g2.ptr as *const _ as *mut c_void, &self.d_state.ptr as *const _ as *mut c_void, &d_i as *const _ as *mut c_void, &ks_i as *const _ as *mut c_void,
                 ];
-                self.drv.check(unsafe { (self.drv.cuLaunchKernel)(self.kernels.dwconv_silu, d.div_ceil(256) as u32, t3 as u32, 1, 256, 1, 1, 0, self.stream, p_dw.as_mut_ptr(), std::ptr::null_mut()) }, "dwconv")
+                self.drv.check(unsafe { (self.drv.cuLaunchKernel)(self.kernels.dwconv_silu, d.div_ceil(256) as u32, t3.div_ceil(4) as u32, 1, 256, 1, 1, 0, self.stream, p_dw.as_mut_ptr(), std::ptr::null_mut()) }, "dwconv")
             })?;
             timed("enc gemm conv_pw2", &|| self.launch_gemm(self.d_g2.ptr, &format!("{o}conv.pw2.w"), Some(&format!("{o}conv.pw2.b")), self.d_x.ptr, t3, 0, 1, d, d, EPI_RESIDUAL, 1.0))?;
             timed("enc rmsnorm", &|| self.launch_rmsnorm(self.d_x.ptr, &format!("{o}norm_feed_forward2"), self.d_xn.ptr, t3, d, eps))?;
@@ -1842,13 +2318,31 @@ impl Backend for CudaBackend {
         let ckv_dim = ckv_heads * dc.head_dim;
         let dec_eps = dc.eps as f32;
         timed("cross_kv", &|| {
-            for i in 0..dc.layers {
-                let off = (i * self.max_t3 * 2 * ckv_dim * 2) as u64;
-                let dst = self.d_cross_kv.ptr + off;
-                self.launch_gemm(self.d_enc.ptr, &format!("dec.{i}.cross.kv.w"), None, dst, t3, 0, 1, 2 * ckv_dim, d, EPI_STORE, 1.0)?;
-                self.launch_norm_rope(dst, dc.head_dim, t3, 2 * ckv_dim, 0, ckv_heads, 0, 0, None, &format!("dec.{i}.cross.kn"), self.d_dec_cos.ptr, self.d_dec_sin.ptr, false, dec_eps)?;
-            }
-            Ok(())
+            self.launch_gemm_ptr(self.d_enc.ptr, self.d_cross_kv_w.ptr, self.d_weights.ptr, 0, self.d_sub0.ptr, t3, 0, 1, dc.layers * 2 * ckv_dim, d, EPI_STORE, 1.0)?;
+            let max_t3_i = self.max_t3 as i32;
+            let l_dec_i = dc.layers as i32;
+            let ckvh_i = ckv_heads as i32;
+            let mut p_ckv: [*mut c_void; 8] = [
+                &self.d_sub0.ptr as *const _ as *mut c_void,
+                &self.d_cross_kn_w.ptr as *const _ as *mut c_void,
+                &self.d_cross_kv.ptr as *const _ as *mut c_void,
+                &self.d_state.ptr as *const _ as *mut c_void,
+                &max_t3_i as *const _ as *mut c_void,
+                &l_dec_i as *const _ as *mut c_void,
+                &ckvh_i as *const _ as *mut c_void,
+                &dec_eps as *const _ as *mut c_void,
+            ];
+            self.drv.check(
+                unsafe {
+                    (self.drv.cuLaunchKernel)(
+                        self.kernels.cross_kv_norm_transpose,
+                        t3 as u32, dc.layers as u32, 1,
+                        (32 * ckv_heads) as u32, 1, 1,
+                        0, self.stream, p_ckv.as_mut_ptr(), std::ptr::null_mut(),
+                    )
+                },
+                "cross_kv_norm_transpose",
+            )
         })?;
 
         Ok(totals.into_iter().map(|(k, (us, n))| (k.to_string(), us, n)).collect())
@@ -1861,6 +2355,12 @@ impl Drop for CudaBackend {
             let _ = (self.drv.cuCtxSetCurrent)(self.ctx);
             for b in &self.enc_buckets {
                 (self.drv.cuGraphExecDestroy)(b.graph);
+            }
+            if let Some((_, g)) = self.graph_dec_loop {
+                (self.drv.cuGraphExecDestroy)(g);
+            }
+            if let Some(g) = self.graph_while_step {
+                (self.drv.cuGraphExecDestroy)(g);
             }
             if let Some((_, g)) = self.graph_prompt {
                 (self.drv.cuGraphExecDestroy)(g);
@@ -1879,11 +2379,12 @@ impl Drop for CudaBackend {
             (self.drv.cuStreamDestroy_v2)(self.stream);
 
             let bufs = [
-                &self.d_weights, &self.d_audio, &self.d_mel, &self.d_mel_stats, &self.d_mel_cos, &self.d_mel_sin,
-                &self.d_sub0, &self.d_sub1, &self.d_sub1p, &self.d_sub2, &self.d_sub2p, &self.d_x, &self.d_xn,
-                &self.d_h, &self.d_qkv, &self.d_ah, &self.d_g, &self.d_g2, &self.d_enc, &self.d_enc_cos, &self.d_enc_sin,
-                &self.d_dec_cos, &self.d_dec_sin, &self.d_cross_kv, &self.d_xd, &self.d_dqkv, &self.d_dah, &self.d_dq,
-                &self.d_dh, &self.d_logits, &self.d_cache_k, &self.d_cache_v, &self.d_tokens, &self.d_state,
+                &self.d_weights, &self.d_cross_kv_w, &self.d_cross_kn_w, &self.d_audio, &self.d_mel, &self.d_mel_stats,
+                &self.d_mel_tw, &self.d_mel_bin_range, &self.d_conv_w, &self.d_sub0, &self.d_sub1, &self.d_sub1p,
+                &self.d_sub2, &self.d_sub2p, &self.d_x, &self.d_xn, &self.d_h, &self.d_qkv, &self.d_ah, &self.d_g,
+                &self.d_g2, &self.d_enc, &self.d_enc_cossin, &self.d_dec_cossin, &self.d_cross_kv, &self.d_xd,
+                &self.d_dqkv, &self.d_dah, &self.d_dq, &self.d_dh, &self.d_logits, &self.d_cache_k, &self.d_cache_v,
+                &self.d_tokens, &self.d_state,
             ];
             for b in bufs {
                 (self.drv.cuMemFree_v2)(b.ptr);
@@ -1893,6 +2394,9 @@ impl Drop for CudaBackend {
             }
             for h in [&self.h_audio, &self.h_done, &self.h_state, &self.h_tokens] {
                 (self.drv.cuMemFreeHost)(h.host);
+            }
+            if let Some(cm) = self.cond_module {
+                (self.drv.cuModuleUnload)(cm);
             }
             (self.drv.cuModuleUnload)(self.module);
             (self.drv.cuDevicePrimaryCtxRelease_v2)(self.device);

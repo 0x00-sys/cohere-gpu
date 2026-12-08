@@ -83,11 +83,18 @@ def compile_ptx(nvrtc: ctypes.CDLL, src_bytes: bytes, arch: str, includes: list[
 def main() -> None:
     root = Path(__file__).resolve().parent.parent
     src = (root / "kernels" / "cuda" / "cohere.cu").read_bytes()
+    cond_src = (root / "kernels" / "cuda" / "cohere_cond.cu").read_bytes()
     nvrtc, includes = find_nvrtc()
     print(f"includes: {includes}")
 
     for arch, name in (("compute_80", "cohere_sm80.ptx"), ("compute_75", "cohere_sm75.ptx")):
         ptx = compile_ptx(nvrtc, src, arch, includes)
+        out = root / "kernels" / "cuda" / name
+        out.write_bytes(ptx)
+        print(f"wrote {out} ({len(ptx) / 1024:.1f} KiB)")
+
+    for arch, name in (("compute_80", "cohere_cond_sm80.ptx"), ("compute_75", "cohere_cond_sm75.ptx")):
+        ptx = compile_ptx(nvrtc, cond_src, arch, includes)
         out = root / "kernels" / "cuda" / name
         out.write_bytes(ptx)
         print(f"wrote {out} ({len(ptx) / 1024:.1f} KiB)")
