@@ -230,8 +230,105 @@ impl Model {
                 return Ok(p.as_slice());
             }
         }
-        Err(Error::InvalidModel(format!(
+        Err(Error::InvalidInput(format!(
             "prompt for language='{language}' mode='{mode}' not found in index.json (re-export with --languages {language})"
         )))
+    }
+
+    /// Resolve the decoder prompt for any of the 14 supported Cohere languages or "auto".
+    /// Falls back to swapping the final language token via `vocab.json` so older English-only
+    /// exports support all languages and auto-detection without re-exporting.
+    pub fn resolve_prompt(
+        &self,
+        raw_language: &str,
+        mode: &str,
+        token_lookup: impl Fn(&str) -> Option<i32>,
+    ) -> Result<(String, Vec<i32>)> {
+        let lang = normalize_language(raw_language);
+        if !is_supported_language(&lang) {
+            return Err(Error::InvalidInput(format!(
+                "unsupported language '{raw_language}' (supported: auto, {})",
+                SUPPORTED_LANGUAGES.join(", ")
+            )));
+        }
+
+        let key = format!("{lang}:{mode}");
+        if let Some(p) = self.config.prompts.get(&key) {
+            return Ok((lang, p.clone()));
+        }
+        if lang == "en" {
+            if let Some(p) = self.config.prompts.get(mode) {
+                return Ok((lang, p.clone()));
+            }
+        }
+
+        let base = self
+            .config
+            .prompts
+            .get(&format!("en:{mode}"))
+            .or_else(|| self.config.prompts.get(mode))
+            .or_else(|| {
+                let suffix = format!(":{mode}");
+                self.config
+                    .prompts
+                    .iter()
+                    .find(|(k, _)| k.ends_with(&suffix))
+                    .map(|(_, v)| v)
+            })
+            .ok_or_else(|| Error::InvalidModel(format!("no base prompt found for mode '{mode}'")))?;
+
+        let piece = if lang == "auto" {
+            "<|unklang|>".to_string()
+        } else {
+            format!("<|{lang}|>")
+        };
+        let tok_id = token_lookup(&piece).ok_or_else(|| {
+            Error::InvalidModel(format!(
+                "language token {piece} missing from vocab.json (re-export with --languages all)"
+            ))
+        })?;
+        let mut seq = base.clone();
+        if let Some(last) = seq.last_mut() {
+            *last = tok_id;
+        } else {
+            return Err(Error::InvalidModel("base prompt is empty".into()));
+        }
+        Ok((lang, seq))
+    }
+}
+
+/// The 14 languages natively supported by Cohere Transcribe 2.0.
+pub const SUPPORTED_LANGUAGES: &[&str] = &[
+    "en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar",
+];
+
+pub fn is_supported_language(lang: &str) -> bool {
+    lang == "auto" || SUPPORTED_LANGUAGES.contains(&lang)
+}
+
+/// Normalize ISO-639-1, BCP-47 tags (`en-US`, `zh-Hans`, `pt_BR`), full language names,
+/// or empty/"auto" into canonical Cohere language codes.
+pub fn normalize_language(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "auto" || trimmed == "detect" || trimmed == "unk" || trimmed == "none" {
+        return "auto".into();
+    }
+    let base = trimmed.split(['-', '_']).next().unwrap_or(&trimmed);
+    match base {
+        "english" | "eng" => "en".into(),
+        "french" | "fra" | "fre" => "fr".into(),
+        "german" | "deu" | "ger" => "de".into(),
+        "italian" | "ita" => "it".into(),
+        "spanish" | "spa" => "es".into(),
+        "portuguese" | "por" => "pt".into(),
+        "greek" | "ell" | "gre" => "el".into(),
+        "dutch" | "nld" | "dut" => "nl".into(),
+        "polish" | "pol" => "pl".into(),
+        "chinese" | "mandarin" | "zho" | "chi" | "cmn" => "zh".into(),
+        "japanese" | "jpn" => "ja".into(),
+        "korean" | "kor" => "ko".into(),
+        "vietnamese" | "vie" => "vi".into(),
+        "arabic" | "ara" => "ar".into(),
+        other => other.into(),
     }
 }

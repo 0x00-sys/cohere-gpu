@@ -41,14 +41,11 @@ Requires Python 3.10+ for the one-time export from Hugging Face:
 python3 -m venv .venv
 .venv/bin/pip install -r tools/requirements.txt
 
-# Export Nano (~845 MiB -> ~/.cache/cohere-gpu/nano)
+# Export Nano (~845 MiB -> ~/.cache/cohere-gpu/nano; includes all 14 languages + auto)
 .venv/bin/python tools/export.py --model nano
 
 # Or export the full 2B model (~4.0 GiB -> ~/.cache/cohere-gpu/2b)
 .venv/bin/python tools/export.py --model 2b
-
-# Optional: export prompt tokens for all 14 supported languages
-.venv/bin/python tools/export.py --model nano --languages all
 ```
 
 ### 2. Build and transcribe
@@ -61,8 +58,11 @@ cargo build --release
 # List detected CUDA, Vulkan, and CPU devices
 ./target/release/cohere-gpu devices
 
-# Transcribe audio (wav, flac, mp3, m4a, ogg; auto-selects CUDA -> Vulkan -> CPU)
+# Transcribe audio (wav, flac, mp3, m4a, ogg, or '-' for stdin; auto-selects CUDA -> Vulkan -> CPU)
 ./target/release/cohere-gpu transcribe recording.wav --timing
+
+# Auto-detect language across all 14 supported languages (en, fr, de, es, it, pt, el, nl, pl, zh, ja, ko, vi, ar)
+./target/release/cohere-gpu transcribe -l auto recording.wav
 
 # Run the full 2B model, or pick a specific backend / quantization
 ./target/release/cohere-gpu --model 2b transcribe recording.wav --timing
@@ -71,6 +71,47 @@ cargo build --release
 ```
 
 On Windows, run `target\release\cohere-gpu.exe` with the same flags.
+
+## Local HTTP Server (OpenAI & whisper.cpp compatible)
+
+`cohere-gpu serve` keeps the model warm in VRAM and exposes both the **OpenAI Audio Transcriptions API** (`/v1/audio/transcriptions`) and **`whisper.cpp` `whisper-server`** (`/inference`), making it a drop-in local STT backend for OpenAI-compatible dictation clients, scripts, and SDKs:
+
+```bash
+# Start on 127.0.0.1:8080 (defaults to --language auto, clean mode, -60 dBFS silence gating)
+./target/release/cohere-gpu serve
+
+# Or serve the full 2B model on a custom port with an optional Bearer key
+./target/release/cohere-gpu --model 2b serve --port 8080 --api-key local-secret
+```
+
+Test with `curl` (OpenAI or `whisper.cpp` endpoint):
+
+```bash
+# OpenAI-compatible (/v1/audio/transcriptions)
+curl -F file=@recording.wav -F model=whisper-1 http://127.0.0.1:8080/v1/audio/transcriptions
+
+# whisper.cpp-compatible (/inference)
+curl -F file=@recording.wav -F response_format=json http://127.0.0.1:8080/inference
+```
+
+With the OpenAI Python SDK or any OpenAI-compatible app, set the base URL to `http://127.0.0.1:8080/v1` and model to `whisper-1` (or `cohere-transcribe-2.0-nano` / `cohere-transcribe-2.0`):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local")
+with open("recording.wav", "rb") as f:
+    res = client.audio.transcriptions.create(model="whisper-1", file=f)
+print(res.text)
+```
+
+Supported endpoints and options:
+- `POST /v1/audio/transcriptions`, `POST /audio/transcriptions`, `POST /inference` — accepts `multipart/form-data` (`file` or `audio`, `model`, `language`, `mode=clean|verbatim`, `response_format=json|text|verbose_json|srt|vtt`) or raw audio bytes with query parameters.
+- `GET /v1/models` — advertises the loaded model ID and `whisper-1`.
+- `GET /health` — returns backend, device, model, and default settings.
+- Dictation safeguards enabled by default: `-60 dBFS` silence gating (skips dead air before GPU dispatch) and automatic greedy repetition-loop / decode-cap recovery via quiet-point chunk splitting.
+
+> Note: Desktop apps like Handy and Hex currently load local `.gguf` files in-process through `transcribe.cpp` rather than calling an external HTTP STT endpoint, so they cannot run `cohere-gpu` via their custom-model picker without an external-endpoint adapter. Any voice-to-text app, hotkey script, or client that supports a custom OpenAI Whisper or `whisper-server` URL can connect directly to `cohere-gpu serve`.
 
 ## Library Usage
 
@@ -112,9 +153,10 @@ Every backend implements the `Backend` trait in `src/backend/mod.rs` and shares 
 ## CLI Commands
 
 - `cohere-gpu devices` — list all detected CUDA, Vulkan, and CPU devices
-- `cohere-gpu transcribe [--verbatim] [--language en] [--timing] [--tokens] <files...>`
+- `cohere-gpu transcribe [--verbatim] [-l|--language en|auto|...] [--timing] [--tokens] [--no-silence-gate] [--no-loop-recovery] <files...>`
+- `cohere-gpu serve [--host 127.0.0.1] [-p|--port 8080] [--verbatim] [-l|--language auto] [--api-key KEY] [--max-upload-mb 128]`
 - `cohere-gpu bench <audio> [iters]` — median and minimum latency over repeated runs
-- `cohere-gpu eval --manifest <m.jsonl> --out <r.jsonl> [--verbatim] [--limit N]`
+- `cohere-gpu eval --manifest <m.jsonl> --out <r.jsonl> [--verbatim] [-l|--language en] [--limit N]`
 - `cohere-gpu profile <audio>` — per-stage GPU kernel timing breakdown (CUDA)
 - `cohere-gpu stepbench` — active vs. idle per-step decoder latency
 
@@ -134,10 +176,11 @@ To verify exported weights against Hugging Face `transformers`:
 
 ```
 src/
-  lib.rs              public Engine API
+  lib.rs              public Engine API, silence gating, and loop recovery
   main.rs             CLI
-  model.rs            mmap weight loader and config parser (Nano & 2B)
-  audio.rs            symphonia audio decoding, resampling, and quiet-point chunking
+  server.rs           OpenAI and whisper.cpp compatible HTTP/1.1 server
+  model.rs            mmap weight loader, config parser, and multilingual prompts
+  audio.rs            symphonia audio decoding, resampling, silence check, and chunking
   tokenizer.rs        vocab loader and SentencePiece/byte-fallback detokenizer
   backend/
     mod.rs            Backend trait, device enumeration, and auto-selection

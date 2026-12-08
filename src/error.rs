@@ -11,6 +11,9 @@ pub enum Error {
     #[error("audio error: {0}")]
     Audio(String),
 
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+
     #[error("backend unavailable: {0}")]
     BackendUnavailable(String),
 

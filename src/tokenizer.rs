@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -14,6 +14,7 @@ struct VocabFile {
 pub struct Detokenizer {
     pieces: Vec<Vec<u8>>,
     special: HashSet<i32>,
+    piece_to_id: HashMap<String, i32>,
 }
 
 impl Detokenizer {
@@ -23,7 +24,9 @@ impl Detokenizer {
         let vocab: VocabFile = serde_json::from_str(&text)?;
         let special: HashSet<i32> = vocab.special.into_iter().collect();
         let mut pieces = Vec::with_capacity(vocab.pieces.len());
-        for piece in vocab.pieces {
+        let mut piece_to_id = HashMap::with_capacity(vocab.pieces.len());
+        for (idx, piece) in vocab.pieces.into_iter().enumerate() {
+            piece_to_id.entry(piece.clone()).or_insert(idx as i32);
             if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
                 if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
                     pieces.push(vec![b]);
@@ -32,7 +35,15 @@ impl Detokenizer {
             }
             pieces.push(piece.replace('\u{2581}', " ").into_bytes());
         }
-        Ok(Self { pieces, special })
+        Ok(Self {
+            pieces,
+            special,
+            piece_to_id,
+        })
+    }
+
+    pub fn token_id(&self, piece: &str) -> Option<i32> {
+        self.piece_to_id.get(piece).copied()
     }
 
     pub fn decode(&self, ids: &[i32]) -> String {

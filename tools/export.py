@@ -46,7 +46,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Export Cohere Transcribe 2.0 weights for cohere-gpu")
     parser.add_argument("--model", default="nano", help="Model preset ('nano', '2b') or Hugging Face repo id")
     parser.add_argument("--out", type=Path, default=None, help="Output directory")
-    parser.add_argument("--languages", default="en", help="Comma-separated language codes or 'all'")
+    parser.add_argument("--languages", default="all", help="Comma-separated language codes or 'all'")
     args = parser.parse_args()
 
     model_id = MODELS.get(args.model, args.model)
@@ -181,11 +181,16 @@ def main() -> None:
             fh.write(b"\0" * end_pad)
             offset += end_pad
 
-    # Build prompts for requested languages
+    # Build prompts for requested languages plus auto-detection
     tok = processor.tokenizer
     dummy = np.zeros(16000, np.float32)
     prompts: dict[str, list[int]] = {}
+    for mode in ("verbatim", "clean"):
+        ids = processor.apply_transcription_request(dummy, language=None, transcript_mode=mode)
+        prompts[f"auto:{mode}"] = ids["decoder_input_ids"][0].tolist()
     for lang in langs:
+        if lang == "auto":
+            continue
         for mode in ("verbatim", "clean"):
             ids = processor.apply_transcription_request(dummy, language=lang, transcript_mode=mode)
             seq = ids["decoder_input_ids"][0].tolist()

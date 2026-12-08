@@ -1,16 +1,17 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
-use cohere_gpu::audio::read_audio;
+use cohere_gpu::audio::{read_audio, read_audio_bytes};
 use cohere_gpu::backend::common::QuantMode;
 use cohere_gpu::backend::{enumerate_devices, BackendKind};
 use cohere_gpu::model::Model;
-use cohere_gpu::{Engine, EngineOptions, TranscribeMode};
+use cohere_gpu::server::{serve, ServerConfig};
+use cohere_gpu::{Engine, EngineOptions, TranscribeMode, TranscribeOptions};
 
 #[derive(Parser)]
 #[command(name = "cohere-gpu", about = "Native GPU inference engine for Cohere Transcribe 2.0 (CUDA, Vulkan, CPU)")]
@@ -44,17 +45,52 @@ enum Cmd {
     /// List available CUDA, Vulkan, and CPU devices
     Devices,
 
-    /// Transcribe one or more audio files (wav, flac, mp3, m4a, ogg)
+    /// Transcribe one or more audio files (wav, flac, mp3, m4a, ogg; or '-' for stdin)
     Transcribe {
         #[arg(long)]
         verbatim: bool,
-        #[arg(long, default_value = "en")]
+        /// Language code (en, fr, de, es, it, pt, el, nl, pl, zh, ja, ko, vi, ar) or 'auto'
+        #[arg(short = 'l', long, default_value = "en")]
         language: String,
         #[arg(long)]
         timing: bool,
         #[arg(long)]
         tokens: bool,
+        /// Disable -60 dBFS silence gating
+        #[arg(long)]
+        no_silence_gate: bool,
+        /// Disable repetition-loop chunk splitting recovery
+        #[arg(long)]
+        no_loop_recovery: bool,
         files: Vec<PathBuf>,
+    },
+
+    /// Start an OpenAI (/v1/audio/transcriptions) and whisper.cpp (/inference) compatible HTTP server
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(short = 'p', long, default_value_t = 8080)]
+        port: u16,
+        #[arg(long)]
+        verbatim: bool,
+        /// Default language when requests omit one (14 Cohere languages or 'auto')
+        #[arg(short = 'l', long, default_value = "auto")]
+        language: String,
+        /// Optional Bearer API key (falls back to $COHERE_GPU_API_KEY if unset)
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Maximum upload size in MiB
+        #[arg(long, default_value_t = 128)]
+        max_upload_mb: usize,
+        /// Override advertised model ID in /v1/models
+        #[arg(long)]
+        model_name: Option<String>,
+        /// Disable -60 dBFS silence gating
+        #[arg(long)]
+        no_silence_gate: bool,
+        /// Disable repetition-loop chunk splitting recovery
+        #[arg(long)]
+        no_loop_recovery: bool,
     },
 
     /// Benchmark a single audio file over N iterations
@@ -64,7 +100,7 @@ enum Cmd {
         iters: usize,
         #[arg(long)]
         verbatim: bool,
-        #[arg(long, default_value = "en")]
+        #[arg(short = 'l', long, default_value = "en")]
         language: String,
     },
 
@@ -76,7 +112,7 @@ enum Cmd {
         out: PathBuf,
         #[arg(long)]
         verbatim: bool,
-        #[arg(long, default_value = "en")]
+        #[arg(short = 'l', long, default_value = "en")]
         language: String,
         #[arg(long, default_value_t = 0)]
         limit: usize,
@@ -95,7 +131,7 @@ enum Cmd {
         audio: PathBuf,
         #[arg(long)]
         verbatim: bool,
-        #[arg(long, default_value = "en")]
+        #[arg(short = 'l', long, default_value = "en")]
         language: String,
     },
 }
@@ -153,6 +189,8 @@ fn run() -> cohere_gpu::error::Result<()> {
             language,
             timing,
             tokens,
+            no_silence_gate,
+            no_loop_recovery,
             files,
         } => {
             if files.is_empty() {
@@ -163,14 +201,26 @@ fn run() -> cohere_gpu::error::Result<()> {
             let mut engine = Engine::load(&model_dir, opts)?;
             let load_s = t_load.elapsed().as_secs_f64();
             let mode = if verbatim { TranscribeMode::Verbatim } else { TranscribeMode::Clean };
+            let tx_opts = TranscribeOptions {
+                mode,
+                language,
+                silence_gate: !no_silence_gate,
+                loop_recovery: !no_loop_recovery,
+            };
             if timing {
                 let d = engine.device_info();
                 eprintln!("loaded on {} [{}] in {:.2} s", d.name, d.backend, load_s);
             }
             let multi = files.len() > 1;
             for path in &files {
-                let audio = read_audio(path)?;
-                let res = engine.transcribe(&audio, mode, &language)?;
+                let audio = if path.as_os_str() == "-" {
+                    let mut buf = Vec::new();
+                    std::io::stdin().read_to_end(&mut buf)?;
+                    read_audio_bytes(buf, None, None)?
+                } else {
+                    read_audio(path)?
+                };
+                let res = engine.transcribe_with_options(&audio, &tx_opts)?;
                 if multi {
                     println!("{}: {}", path.display(), res.text);
                 } else {
@@ -195,6 +245,59 @@ fn run() -> cohere_gpu::error::Result<()> {
                     );
                 }
             }
+        }
+        Cmd::Serve {
+            host,
+            port,
+            verbatim,
+            language,
+            api_key,
+            max_upload_mb,
+            model_name,
+            no_silence_gate,
+            no_loop_recovery,
+        } => {
+            let t_load = Instant::now();
+            let mut engine = Engine::load(&model_dir, opts)?;
+            let load_s = t_load.elapsed().as_secs_f64();
+            let mode = if verbatim { TranscribeMode::Verbatim } else { TranscribeMode::Clean };
+            eprintln!(
+                "loaded {} on {} [{}] in {:.2} s; warming up...",
+                engine.model().config.model,
+                engine.device_info().name,
+                engine.device_info().backend,
+                load_s
+            );
+            engine.warmup(mode, &language)?;
+
+            let advertised = model_name.unwrap_or_else(|| {
+                engine
+                    .model()
+                    .config
+                    .model
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&cli.model)
+                    .to_string()
+            });
+            let resolved_key = api_key.or_else(|| {
+                std::env::var("COHERE_GPU_API_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            let cfg = ServerConfig {
+                host,
+                port,
+                default_mode: mode,
+                default_language: language,
+                silence_gate: !no_silence_gate,
+                loop_recovery: !no_loop_recovery,
+                api_key: resolved_key,
+                max_upload_bytes: max_upload_mb.max(1) * 1024 * 1024,
+                model_name: advertised,
+                quant_label: format!("{:?}", cli.quant).to_lowercase(),
+            };
+            serve(engine, cfg)?;
         }
         Cmd::Bench {
             audio: audio_path,
@@ -316,6 +419,7 @@ fn run() -> cohere_gpu::error::Result<()> {
                 "vendor": d.vendor,
                 "model": engine.model().config.model,
                 "mode": mode.as_str(),
+                "language": language,
                 "quant": format!("{:?}", cli.quant).to_lowercase(),
                 "load_s": load_s,
                 "clips": clips.len(),
