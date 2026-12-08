@@ -1,0 +1,7 @@
+transformers[torch,audio] @ git+https://github.com/huggingface/transformers@cc004a643439eb5d1e7d271aae8d92af4c16699f
+torch==2.15.0
+torchaudio==2.11.1
+safetensors==0.8.0
+numpy==2.5.5
+huggingface-hub==2.6.0
+soundfile

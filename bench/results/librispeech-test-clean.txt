@@ -1,0 +1,16 @@
+LibriSpeech test-clean (2,620 clips, 5.4 hours, batch=1), Intel Core i7-13700K + NVIDIA GeForce RTX 4090 (24 GB), WSL2 Linux (CUDA driver 13.5), 8 December 2026.
+
+Full 2,620 clips:
+run                                clips    WER   RTFx  p50 ms  p95 ms load s
+nano-cuda-int4-clean                2620  1.82%    832     7.8    17.3   3.42
+nano-cuda-int4-verbatim             2620  1.77%    785     8.2    18.3   3.85
+nano-cuda-int8-verbatim             2620  1.77%    698     8.8    21.8   3.22
+2b-cuda-int4-verbatim               2620  1.50%    290    23.7    43.7   3.54
+2b-cuda-int4-clean                  2620  1.55%    281    24.2    46.0   4.20
+
+Same-slice comparison against Cohere's transformers PyTorch implementation (CUDA bf16) on the same RTX 4090:
+run                                clips    WER   RTFx  p50 ms  p95 ms load s
+nano-cuda-int4-200                   200  1.82%    784     9.8    23.7   3.85
+pytorch-nano-200                     200  1.65%     27   279.0   739.2   2.09
+2b-cuda-int4-100                     100  1.15%    320    27.3    48.0   3.54
+pytorch-2b-100                       100  1.15%     13   627.4  1389.0  15.83
